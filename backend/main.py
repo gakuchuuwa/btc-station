@@ -38,6 +38,8 @@ from dashboard_api import router as dashboard_router
 # AI 策略生成（Claude）+ 收款占位
 from ai_strategy import router as ai_router
 from billing_api import router as billing_router
+# 自有账号体系：注册 / 邮箱验证 / 登录会话
+from auth_api import router as auth_router
 
 feeder = DataFeeder('okx')
 
@@ -83,6 +85,7 @@ app.include_router(dashboard_router, prefix="/api")
 
 app.include_router(ai_router, prefix="/api")
 app.include_router(billing_router, prefix="/api")
+app.include_router(auth_router, prefix="/api")
 
 class StrategyRequest(BaseModel):
     code: str

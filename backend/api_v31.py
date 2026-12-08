@@ -75,134 +75,15 @@ def _count_monthly_backtests(user_id: str) -> int:
         return 0
 
 
-# ── JWT auth dependency ───────────────────────────────────────────────────────
-
-import base64 as _b64
-
-DEV_MODE = os.environ.get("DEV_MODE", "false").lower() == "true"
-_DEV_USER_ID_CACHE: str | None = None
-
-def _ensure_dev_user() -> str:
-    """Create (or find) a dev user in Supabase Auth so the UUID is real."""
-    global _DEV_USER_ID_CACHE
-    if _DEV_USER_ID_CACHE:
-        return _DEV_USER_ID_CACHE
-
-    import requests as _req
-    email = "dev@btcstation.local"
-    headers = {
-        "apikey": _sb_key(),
-        "Authorization": f"Bearer {_sb_key()}",
-        "Content-Type": "application/json",
-    }
-    # Try to list existing users with this email
-    try:
-        r = _req.get(
-            f"{_sb_url()}/auth/v1/admin/users",
-            headers=headers, timeout=10,
-        )
-        if r.ok:
-            for u in r.json().get("users", []):
-                if u.get("email") == email:
-                    _DEV_USER_ID_CACHE = u["id"]
-                    logger.info(f"[DEV] Found existing dev user: {_DEV_USER_ID_CACHE}")
-                    return _DEV_USER_ID_CACHE
-    except Exception as e:
-        logger.warning(f"[DEV] Failed to list users: {e}")
-
-    # Create new dev user
-    try:
-        r = _req.post(
-            f"{_sb_url()}/auth/v1/admin/users",
-            headers=headers,
-            json={
-                "email": email,
-                "password": "dev-password-btcstation-2024",
-                "email_confirm": True,
-                "user_metadata": {"role": "dev"},
-            },
-            timeout=10,
-        )
-        if r.ok:
-            _DEV_USER_ID_CACHE = r.json()["id"]
-            logger.info(f"[DEV] Created dev user: {_DEV_USER_ID_CACHE}")
-            return _DEV_USER_ID_CACHE
-        else:
-            logger.error(f"[DEV] Create user failed: {r.status_code} {r.text[:200]}")
-    except Exception as e:
-        logger.error(f"[DEV] Create user exception: {e}")
-
-    # Last resort fallback
-    _DEV_USER_ID_CACHE = "00000000-0000-0000-0000-000000000000"
-    return _DEV_USER_ID_CACHE
-
-import hashlib as _hashlib
-import threading as _threading
-import time as _time
-
-_VERIFIED_TOKEN_CACHE: dict = {}   # token 哈希 -> (user_id, 过期时间戳)
-_VERIFIED_TOKEN_LOCK = _threading.Lock()
-
-
-def _jwt_exp(token: str):
-    """只读取 JWT 里的 exp 用来决定缓存时长；身份一律以 Supabase Auth 校验结果为准。"""
-    try:
-        parts = token.split(".")
-        padded = parts[1] + "=" * (4 - len(parts[1]) % 4)
-        exp = json.loads(_b64.urlsafe_b64decode(padded)).get("exp")
-        return float(exp) if isinstance(exp, (int, float)) else None
-    except Exception:
-        return None
-
-
-def _get_user_id(authorization: str | None = None) -> str:
-    """
-    从 Supabase access token 得到 user_id。
-    必须经 Supabase Auth 接口验证签名与有效期，禁止仅 Base64 解码就信任 sub。
-    验证通过的 token 在内存缓存最多 5 分钟，避免每次请求都访问 Supabase。
-    """
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="未登录")
-    token = authorization.split(" ", 1)[1].strip()
-    if not token:
-        raise HTTPException(status_code=401, detail="未登录")
-    if not _sb_url() or not _sb_key():
-        raise HTTPException(status_code=401, detail="鉴权服务未配置")
-
-    now = _time.time()
-    key = _hashlib.sha256(token.encode("utf-8")).hexdigest()
-    with _VERIFIED_TOKEN_LOCK:
-        hit = _VERIFIED_TOKEN_CACHE.get(key)
-        if hit and now < hit[1]:
-            return hit[0]
-
-    exp = _jwt_exp(token)
-    if exp is not None and exp <= now:
-        raise HTTPException(status_code=401, detail="Token 无效或已过期，请重新登录")
-
-    try:
-        import requests as _req
-        r = _req.get(
-            f"{_sb_url()}/auth/v1/user",
-            headers={"apikey": _sb_key(), "Authorization": f"Bearer {token}"},
-            timeout=10,
-        )
-        uid = r.json().get("id") if r.status_code == 200 else None
-    except Exception:
-        uid = None
-
-    if not uid:
-        raise HTTPException(status_code=401, detail="Token 无效或已过期，请重新登录")
-
-    expire_at = min(now + 300, exp) if exp is not None else now + 300
-    with _VERIFIED_TOKEN_LOCK:
-        _VERIFIED_TOKEN_CACHE[key] = (uid, expire_at)
-        if len(_VERIFIED_TOKEN_CACHE) > 256:
-            _VERIFIED_TOKEN_CACHE.pop(next(iter(_VERIFIED_TOKEN_CACHE)), None)
-    return uid
-
+# ── 鉴权依赖 ─────────────────────────────────────────────────────────────────
+# 账号体系由后端自己负责（auth_api.py：scrypt 密码哈希 + 邮箱验证 + 不透明会话令牌），
+# 不再校验 Supabase Auth 的 JWT。会话令牌来自 HttpOnly Cookie，或 API 客户端的 Authorization: Bearer。
 
 from fastapi import Header
+
+import auth_api
+
+DEV_MODE = os.environ.get("DEV_MODE", "false").lower() == "true"
 
 _PUBLIC_PROXY_HEADERS = ("cf-connecting-ip", "cf-ray", "cf-ipcountry", "cdn-loop")
 _dev_warned = False
@@ -230,10 +111,16 @@ def _dev_mode_active(request: Request | None) -> bool:
     return host in ("127.0.0.1", "::1", "localhost", "testclient")
 
 
-async def current_user(request: Request, authorization: str = Header(default=None)) -> str:
+def _ensure_dev_user() -> str:
+    """本机开发用户：邮箱取 env DEV_USER_EMAIL，存在自有账号库里，无密码（代码里不再有写死的密码）。"""
+    return auth_api.ensure_dev_user()
+
+
+def current_user(request: Request, authorization: str = Header(default=None)) -> str:
+    """所有需要登录的接口统一用这个依赖，返回服务器生成的用户 UUID。"""
     if _dev_mode_active(request):
         return _ensure_dev_user()
-    return _get_user_id(authorization)
+    return auth_api.resolve_user_id(request, authorization)
 
 
 # ── Models ────────────────────────────────────────────────────────────────────
