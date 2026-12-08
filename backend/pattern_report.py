@@ -285,17 +285,19 @@ async def analyze_pattern_report(file: UploadFile = File(...)) -> Dict[str, Any]
     )
     entries["进场信号"] = entries[col_signal].astype(str)
 
-    # Scale-in 加仓单一律归入 P7 形态——所有底仓形态的加仓在策略里已统一为同一套算法、
-    # 同一个仓位倍数，故归因上也是同一个形态（2026-09-04 用户定）。
-    #   新版策略注释已带编号（"Scale-in Long-P7"）→ 上面的正则直接提取，无需处理。
-    #   旧版注释无编号（"Scale-in Long 1"）→ 形态为空，在此按方向补成 P7多 / P7空。
+    # Scale-in 加仓单一律归入 P9 形态——所有底仓形态的加仓在策略里已统一为同一套算法、
+    # 同一个仓位倍数，故归因上也是同一个形态。
+    #   新版策略注释已带编号（"加仓做多-P9" / "Scale-in Long-P9"）→ 上面的正则直接提取。
+    #   旧版无编号或仍写 P7 的 Scale-in → 形态为空时按方向补成 P9多 / P9空。
     scale_mask = (
-        entries[col_signal].astype(str).str.contains("Scale-in", na=False)
+        entries[col_signal].astype(str).str.contains("Scale-in|加仓", na=False, regex=True)
         & entries["形态"].isna()
     )
     entries.loc[scale_mask, "形态"] = entries.loc[scale_mask, "方向"].map(
-        lambda d: "P7" + _DIR_SUFFIX.get(d, "")
+        lambda d: "P9" + _DIR_SUFFIX.get(d, "")
     )
+    # 历史清单里仍标成 P7 的加仓，统一归并到 P9（仅改归因标签，不改盈亏）
+    entries["形态"] = entries["形态"].replace({"P7多": "P9多", "P7空": "P9空"})
 
     # 仍无形态的（如"开盘价"未平仓收尾单）保留原信号名作为分组标签
     no_pattern_mask = entries["形态"].isna()

@@ -1,26 +1,35 @@
 """
-海龟 SSL 双系统 6形态 ATR 动态止损策略 — VectorBT 格式
-基于 Pine Script v6 版本移植（同步 20261111BTC4HPINE.md，20261106/20261111 版）
-默认：基础风险 5.0%、本金 27000 USDT（实盘模式固定本金）、手续费 0.1%、滑点 50 ticks×0.1、起算 2022-01-01。
+海龟 SSL 6形态 突破 ATR 动态止损策略 — VectorBT 格式
+与 Pine 版 20261123BTC4HPINE_突破做多.md 逐笔对齐（参数名、默认值、成交规则一致）。
+默认：风险 5%、本金 20000 USDT（实盘模式固定本金）、手续费 0.1%、滑点 50 ticks×0.1、从第一根K线开始回测、不计资金费（与 TV 报告一致）。
 
-核心逻辑：
-- 双 SSL 通道（RMA高/低）识别 6 种市场形态
-- 牛熊过滤器（P4试探空/S2下轨突破确认 / 起始可自动判定 / 可手动定时切换）
-- 熊转牛两条路径（P1突破多单成交即转牛 / P6试探多单盈利转牛）
-- 唐奇安突破只用 S2（144 根），双系统已删除
-- MACD 接力做多（P2/P3）/ 做空（P5）
-- 非对称 OBV 振荡器过滤（仅约束 MACD 接力单，突破单可豁免）
-- ATR 初始止损 + 追踪止损 + 百分比止损 + 通道反向突破平仓
-- 金字塔加仓（统一按 P7 倍数；按底仓形态选触发方式：激活即加 / 突破前高 / 转P1(空P4) / 不加）
-- 加仓后全仓亏损封顶（百分比止损与 均价∓R×倍数÷总数量 取更近者）
-
-调参建议：
-  system2_period 100~200, atr_period 30~80
-  atr_mult_init 1.5~3.0, atr_mult_long_trail 5~15
+规则（不判断牛熊；一个净持仓，只在空仓时开新单；信号K线收盘确认，下一根开盘成交）：
+- 入场
+  P1/P5/P6（价格在短通道上方）：收盘向上突破 S2 上轨（前144根最高价）→ 做多
+  P2/P3（价格在短通道下方）：先收盘跌破 S2 下轨进入就绪（在 P4 里跌破也算），再 MACD 金叉 + OBV 振荡器 > 0 → 做多
+  P4（两条通道都空头排列）：收盘向下突破 S2 下轨 → 做空（P4 不做多）
+- 仓位：本金 × 风险% × 形态倍数（全部为 1）÷ 初始止损距离；整笔持仓名义价值 ≤ 本金 × 7
+- 加仓 P9：默认方案「只P1加（BTC推荐）」= 只给 P1 多单在追踪止损激活（4 ATR）时加 1 次，倍数 1.7（其他方案见 add_preset）；加仓后止损按新均价更新，全仓亏损封顶为 2.25R
+- 出场（谁先触发谁生效）
+  多单：初始止损 2×ATR（收盘）｜盘中 4% 与 2R 封顶取近者｜浮盈 4×ATR 后保本、11×ATR 追踪｜离开 P1 平仓（满 1 天）｜收盘跌破 S2 下轨
+  空单：初始止损 1.5×ATR（收盘）｜盘中 4% 与 2R 封顶取近者｜浮盈 5×ATR 后保本、3×ATR 追踪｜离开 P4 平仓（满 1 天）｜收盘升破 S2 上轨
+- 资金费：funding_use_history=1 时按真实历史费率扣除（TV 报告不含资金费）
 """
 import pandas as pd
 import numpy as np
 import vectorbt as vbt
+
+
+# ── 加仓方案预设：P1~P6 各自的加仓方式（选项文字与 Pine 一致） ─────────────────
+ADD_PRESET_P1 = "只P1加（BTC推荐）"
+ADD_PRESET_CUSTOM = "自定义（按下方逐形态设置）"
+_A, _T, _O = "追踪激活即加", "转P1(空P4)才加", "不加仓"
+ADD_PRESETS = {
+    ADD_PRESET_P1:   (_A, _O, _O, _O, _O, _O),
+    "只P1加+P4空单加": (_A, _O, _O, _A, _O, _O),
+    "全形态加":       (_A, _A, _A, _A, _A, _A),
+    "多单都等转P1才加": (_A, _T, _T, _O, _T, _T),
+}
 
 
 # ── 工具函数 ──────────────────────────────────────────────────────────────────
@@ -110,17 +119,16 @@ def _macd(close, fast, slow, signal):
 
 
 def _obv_osc(close, volume, length):
-    """非对称 OBV 振荡器 —— P2/P3/P5 这类「逆当前小趋势」入场的量能确认。
+    """非对称 OBV 振荡器 —— P2/P3 反转做多这类「逆当前小趋势」入场的量能确认。
 
     标准 OBV 对每一根下跌 K 线都扣 -volume，在 BTC 的上升趋势里每次回调都扣，
-    导致振荡器频繁转负，把趋势中段的 P2/P3 回调买点大量误杀
-    （实测：标准口径下允许做多的时间只有 49.4%，策略净利 -21%）。
+    导致振荡器频繁转负，把趋势中段的 P2/P3 回调买点大量误杀。
 
     这里改用非对称口径，只认「趋势是否真的走坏」：
         上涨 K 线                      -> +volume
         跌破上一个回调低点              -> -volume
         未跌破前低的普通回调            ->  0
-    实测允许做多的时间 68.5%，只在价格真正跌破前低时才关闭 MACD 接力单。
+    只在价格真正跌破前低时才关闭 MACD 反转单。
 
     与 Pine 端 obv_last_nonup 分支逐根等价。
     """
@@ -167,19 +175,19 @@ def execute(df, parameters):
     obv_length           = int(p.get("obv_length", 13))
     base_risk_percent    = float(p.get("base_risk_percent", 5.0))   # 20261111 Pine: 5%
     # 前端表单字段名为 initial_capital，此处兼容两种写法（否则页面设置的本金不生效）
-    init_cash            = float(p.get("init_cash", p.get("initial_capital", 27000)))
+    init_cash            = float(p.get("init_cash", p.get("initial_capital", 20000)))
     fees                 = float(p.get("fees", 0.001))          # Pine commission_value=0.1%
     # 永续资金费（TV 回测报告不计；两项都为 0 时不计，保持与 TV 逐笔一致）。多头付、空头收（正费率时）。
     #   funding_rate_pct_8h：固定费率估算（%/8h），与 Pine「资金费估算」同一算法：
     #       每根持仓 K 线收盘计一次 = 数量 × 收盘价 × 费率 × (K线小时数/8)
     #   funding_use_history=1：用真实历史费率（Binance BTCUSDT 永续，作 OKX 代理），
     #       每个结算时点（每 8 小时）= 数量 × 当时价格 × 当期费率；优先于固定费率
-    #   实测：2022 起持仓加权平均费率约 0.010%/8h；2020-06 起约 0.032%/8h（2021 牛市费率高）。
-    #   真实费率下净利：2022 起 -13.6%，2020-06 起 -23.1%
     funding_rate_pct_8h  = float(p.get("funding_rate_pct_8h", 0.0))
     funding_use_history  = _bool_param(p.get("funding_use_history", 0), False)
     use_real_capital     = _bool_param(p.get("use_real_capital"), True)
-    real_capital         = float(p.get("real_capital", 27000))
+    real_capital         = float(p.get("real_capital", 20000))
+    # 最大仓位上限（对齐 Pine max_notional_mult）：整笔持仓名义价值 ≤ 本金 × 本倍数，0 = 不设
+    max_notional_mult    = float(p.get("max_notional_mult", 7.0))
     qty_step             = float(p.get("qty_step", 0.001))
     min_qty              = float(p.get("min_qty", 0.001))
     # 滑点两种口径，二选一：
@@ -208,58 +216,55 @@ def execute(df, parameters):
                 "或传入本标的真实的 tick_size。"
                 % (_abs_slip, slippage_ticks, tick_size, _lo_px, 100 * _abs_slip / _lo_px))
     atr_mult_init        = float(p.get("atr_mult_init", 2.0))
+    # 空单初始止损倍数（对齐 Pine atr_mult_init_short）：空单止损距离和空单仓位都按它算（止损距离 = 1R）
+    atr_mult_init_short  = float(p.get("atr_mult_init_short", 1.5))
     atr_mult_long_trail  = float(p.get("atr_mult_long_trail", 11.0))
-    atr_mult_short_trail = float(p.get("atr_mult_short_trail", 3.0))
     profit_atr_mult_long = float(p.get("profit_atr_mult_long", 4.0))
+    # P4 空单的追踪止损（沿用原版 Pine 的空头参数：激活 5 倍 ATR、追踪 3 倍 ATR）
+    atr_mult_short_trail = float(p.get("atr_mult_short_trail", 3.0))
     profit_atr_mult_short= float(p.get("profit_atr_mult_short", 5.0))
     enable_trailing      = _bool_param(p.get("enable_trailing_stop"), True)
     use_breakeven        = _bool_param(p.get("use_breakeven"), True)
-    enable_regime        = _bool_param(p.get("enable_regime_filter"), True)
+    # 入场选择（对齐 Pine「入场选择」）：P1/P5/P6 向上突破做多常开；P2/P3 突破反转做多、P4 向下突破做空默认开启
+    enable_reversal_long = _bool_param(p.get("enable_reversal_long"), True)     # P2/P3 突破反转做多（向下突破后 MACD 金叉）
+    enable_p4_short      = _bool_param(p.get("enable_p4_short"), True)          # P4 只做空：收盘向下突破 S2 下轨
     enable_obv           = _bool_param(p.get("enable_obv_filter"), True)
     # 突破信号豁免 OBV（对齐 Pine enable_obv_breakout_exempt）：
-    # 只有 MACD 接力信号（P2/P3做多、P5做空）受 OBV 约束，通道突破信号（P1/P4/P6）豁免。
+    # 只有 MACD 信号（P2/P3 反转做多）受 OBV 约束，突破单（向上突破做多、P4 向下突破做空）豁免。
     # 旧版接收了该参数却丢弃，导致 OBV 一律覆盖所有信号，与 Pine 不等价。
     obv_breakout_exempt  = _bool_param(p.get("enable_obv_breakout_exempt"), True)
-    pyramid_enable       = _bool_param(p.get("pyramid_enable"), True)
-    pyramid_max_long     = int(p.get("pyramid_max_count_long", 1))
-    # 默认 0 = 空头不加仓（全段实测：空头加仓净利只多约 1%，TV 回撤平均 10,506 → 13,099）
-    pyramid_max_short    = int(p.get("pyramid_max_count_short", 0))
-    # 加仓统一按 P7 形态：绝对倍数，与底仓形态无关（对齐 Pine mult_p7）
-    # 兼容旧参数名 pyramid_mult_u2：仅在未传 mult_p7 时作为相对倍数回退
-    _mult_p7_raw         = p.get("mult_p7", None)
-    mult_p7              = float(_mult_p7_raw) if _mult_p7_raw is not None else 1.7
-    pyramid_mult         = float(p.get("pyramid_mult_u2", 0.5))
+    pyramid_enable       = _bool_param(p.get("pyramid_enable"), True)    # 默认开启（对齐 Pine）
+    pyramid_max_count     = int(p.get("pyramid_max_count_long", 1))   # 沿用参数名，多空共用
+    # 加仓统一按 P9 形态：绝对倍数，与底仓形态无关（对齐 Pine mult_p9）
+    # 兼容旧参数名 mult_p7 / mult_P9 / pyramid_mult_u2
+    _mult_p9_raw         = p.get("mult_p9", p.get("mult_P9", p.get("mult_p7", None)))
+    # 默认 1.7（对齐 Pine）
+    mult_p9              = float(_mult_p9_raw) if _mult_p9_raw is not None else 1.7
     # 按底仓形态分别选择加仓方式（对齐 Pine add_mode_p1..p6）：
     #   追踪激活即加    = 浮盈达到追踪激活倍数那一根立即加仓
-    #   突破前高才加    = 追踪已激活后，等收盘突破前144根最高价(空头跌破最低价)才加
-    #   转P1(空P4)才加 = 追踪已激活后，等形态转为 P1(空头 P4) 才加
+    #   突破前高才加    = 追踪已激活后，等收盘突破前144根最高价才加
+    #   转P1(空P4)才加 = 追踪已激活后，等形态转为 P1 才加（选项文字沿用旧版，保证已保存的参数能对上）
     #   不加仓
-    # 默认：P1/P3/P6 激活即加，P2 转P1才加，P4 突破才加，P5 不加（P4/P5 仅在空头加仓次数≥1 时生效，默认 0）
-    #   全段实测(2020-06起/本金27000/风险4%/4种K线切分平均)：平均净利 715,636，TV 回撤平均 10,506，盈利因子 14.74
     ADD_ACT, ADD_BRK, ADD_TREND, ADD_OFF = "追踪激活即加", "突破前高才加", "转P1(空P4)才加", "不加仓"
     add_mode = {
         1: str(p.get("add_mode_p1", ADD_ACT)),
-        2: str(p.get("add_mode_p2", ADD_TREND)),
+        2: str(p.get("add_mode_p2", ADD_ACT)),
         3: str(p.get("add_mode_p3", ADD_ACT)),
-        4: str(p.get("add_mode_p4", ADD_BRK)),
-        5: str(p.get("add_mode_p5", ADD_OFF)),
+        4: str(p.get("add_mode_p4", ADD_ACT)),
+        5: str(p.get("add_mode_p5", ADD_ACT)),
         6: str(p.get("add_mode_p6", ADD_ACT)),
     }
-    # 熊转牛：P6 试探做多（对齐 Pine enable_p6_bull_switch）
-    enable_p6_bull_switch= _bool_param(p.get("enable_p6_bull_switch"), True)
-    p6_bull_bear_days    = int(p.get("p6_bull_bear_days", 180))
-    # 起始牛熊状态：'牛市' / '熊市' / '自动'（对齐 Pine initial_regime）
-    # '自动' = 在实盘起点那一根按均线排列判定：c1_gt_c2（P1/P2/P3）=牛市，其余（含预热期）=熊市
-    initial_regime       = str(p.get("initial_regime", "熊市"))
-    # 手动切换牛熊（对齐 Pine enable_manual_regime 一组）：到点一次性强置状态，不需任何单子确认
-    enable_manual_regime = _bool_param(p.get("enable_manual_regime"), False)
-    manual_regime_time   = p.get("manual_regime_time", "2026-09-22T00:00:00")
-    manual_regime        = str(p.get("manual_regime", "牛市"))
+    # 加仓方案预设（对齐 Pine add_preset）：选了预设就覆盖上面逐形态设置；选「自定义」才用逐形态设置。
+    # 2026-11-30 从头回测、4 种切分、含资金费：「只P1加」最适合 BTC，见 docs/2026-11-30加仓方式对比结论.md
+    add_preset = str(p.get("add_preset", ADD_PRESET_P1))
+    if add_preset in ADD_PRESETS:
+        add_mode = dict(zip(range(1, 7), ADD_PRESETS[add_preset]))
     realtime_stop_pct    = float(p.get("realtime_stop_percent", 4.0))
+    realtime_stop_pct_short = float(p.get("realtime_stop_percent_short", 4.0))   # 空单盘中硬止损比例（对齐 Pine）
     enable_rt_stop       = _bool_param(p.get("enable_realtime_stop"), True)
     # 加仓后全仓亏损封顶（对齐 Pine enable_add_cap / add_cap_r）：
     # 有加仓时盘中硬止损 = 均价 ∓ R × add_cap_r ÷ 总数量，与百分比止损取离均价更近者
-    # 默认 2.25R：全段实测 1.5~2.5R 净利差别 <0.2%，属保险；关闭后最差单仓亏损 -2,797 → -5,059
+    # 默认 2.25R：开着加仓重测时 1.5R~4R 结果几乎一样，属于保险
     enable_add_cap       = _bool_param(p.get("enable_add_cap"), True)
     add_cap_r            = float(p.get("add_cap_r", 2.25))
     # 底仓亏损封顶（对齐 Pine enable_base_cap / base_cap_r）：未加仓时底仓最坏亏损 ≤ base_cap_r × R。
@@ -270,45 +275,34 @@ def execute(df, parameters):
     # 加仓成交根按「预期新均价、新数量」计算全仓止损（预期均价用加仓信号K线收盘价）
     enable_pre_stop      = _bool_param(p.get("enable_pre_stop"), True)
     enable_p1_switch_exit= _bool_param(p.get("enable_p1_switch_exit"), True)
-    enable_p4_switch_exit= _bool_param(p.get("enable_p4_switch_exit"), True)
+    enable_p4_switch_exit= _bool_param(p.get("enable_p4_switch_exit"), True)   # 持空到达 P4 后形态切换平空
     # 形态切换平仓的最短持仓天数（对齐 Pine switch_exit_min_days）：
     # 底仓入场未满该天数时形态切换不平仓；ATR止损/价格止损/通道平仓不受此限。0=关闭
     switch_exit_min_days = int(p.get("switch_exit_min_days", 1))
     # 通道反向突破平仓（对齐 Pine enable_channel_exit）
     enable_channel_exit  = _bool_param(p.get("enable_channel_exit"), True)
-    channel_exit_long    = _bool_param(p.get("channel_exit_long"), True)
-    channel_exit_short   = _bool_param(p.get("channel_exit_short"), True)
     # 固定数量模式（传入 fixed_qty=1 时跳过风险计算，每笔固定 1 单位，用于与 TV 对比）
     fixed_qty            = p.get("fixed_qty", None)
     if fixed_qty is not None:
         fixed_qty = float(fixed_qty)
-    # start_date = 入场窗口起点（对齐 TV 的 Live Start Time，只过滤入场信号）。
-    # 对齐 Pine：enable_time_filter 默认 true、start_time 默认 2022-01-01。
+    # start_date：只给网页「分年验证(walk-forward)」用——该日期之前的信号不入场。正常回测不传 = 从第一根K线开始。
     start_date           = p.get("start_date", None)
-    if not _bool_param(p.get("enable_time_filter"), True):
-        start_date = None
-    elif start_date is None:
-        start_date = "2022-01-01 00:00:00"
     # data_start_date = 数据起点裁剪（对齐 TV 图表第一根 K 线，使 RMA/hlv 等无限记忆指标预热路径一致）
-    data_start_date      = p.get("data_start_date", "2022-01-01")
+    data_start_date      = p.get("data_start_date", None)
     # 与 TurtleClassicStrategy / TurtleAtrTrailStrategy 共享参数（Dual 不使用，仅接收）
     _max_units_ignored   = p.get("max_units", None)     # Dual 用 pyramid 代替海龟分批加仓
     _unit_add_atr_ignored= p.get("unit_add_atr", None)
     _use_long_ignored    = p.get("use_long", None)      # Dual 由形态/过滤器决定方向
     _use_short_ignored   = p.get("use_short", None)
 
-    # 形态仓位倍数
-    # 7 形态: 多头 P1/P2/P3/P6 + 加仓P7, 空头 P4/P5
-    # (做多P5、做空P6 两条路径实测从未触发，已移除)
+    # 形态仓位倍数：做多 P1/P2/P3/P5/P6，做空 P4（加仓 P9 见 mult_p9）
     mult = {
         (1, True) : float(p.get("mult_p1_l", 1.0)),
         (2, True) : float(p.get("mult_p2_l", 1.0)),
         (3, True) : float(p.get("mult_p3_l", 1.0)),
         (4, False): float(p.get("mult_p4_s", 1.0)),
-
-        (5, False): float(p.get("mult_p5_s", 1.0)),
+        (5, True) : float(p.get("mult_p5_l", 1.0)),
         (6, True) : float(p.get("mult_p6_l", 1.0)),
-
     }
 
     # ── 数据起点裁剪（对齐 TV 图表第一根 K 线）────────────────────────────────
@@ -317,14 +311,7 @@ def execute(df, parameters):
         if df.empty:
             raise ValueError(f"data_start_date={data_start_date} 之后没有数据。")
 
-    # ── 入场时间闸门（对齐 TV：指标/状态机用全部历史计算，start_date 只过滤入场）──
-    # 注意不能用 start_date 裁剪 df：裁剪会让 576 周期 RMA 等指标重新预热约 96 天，
-    # 导致 start_date 后约 4 个月无信号，与 Pine（指标算全图、时间窗只挡入场）分叉。
-    start_ts = None
-    if start_date is not None:
-        start_ts = pd.Timestamp(start_date)
-        if df[df.index >= start_ts].empty:
-            raise ValueError(f"start_date={start_date} 之后没有数据，请检查时间格式或数据范围。")
+    start_ts = pd.Timestamp(start_date) if start_date is not None else None
 
     # ── 指标计算 ────────────────────────────────────────────────────────────────
     high   = df["high"]
@@ -349,7 +336,6 @@ def execute(df, parameters):
     # MACD
     macd_line, macd_sig = _macd(close, macd_fast, macd_slow, macd_signal_period)
     macd_golden = (macd_line > macd_sig) & (macd_line.shift(1) <= macd_sig.shift(1))
-    macd_death  = (macd_line < macd_sig) & (macd_line.shift(1) >= macd_sig.shift(1))
 
     # OBV 振荡器
     obv_osc = _obv_osc(close, volume, obv_length)
@@ -374,32 +360,17 @@ def execute(df, parameters):
     # 当前持仓内所有未平仓"腿"（首入 + N 次加仓），平仓时每条独立结算 PnL
     # 每条 leg 结构：{'entry_ts', 'entry_px', 'qty', 'signal'}
     _open_legs         = []
-    _base_pnl_box      = [0.0]   # _close_legs 写入底仓 PnL（对齐 Pine base_trade_profit）
 
     pos = 0.0
     pos_avg = 0.0
     cash = init_cash
-
-    # 起始牛熊状态（对齐 Pine：置位发生在 start_date 那一根，见主循环）
-    # 默认按 initial_regime 预置；'自动' 时预置为熊市（保守），真正的判定在起点置位处
-    bull = initial_regime == "牛市"
-    bear = not bull
-    p6_locked = False
-    regime_test = None
-    # 熊转牛状态
-    regime_initialized = False
-    # 手动切换牛熊（对齐 Pine enable_manual_regime / manual_regime_done）
-    manual_done = False
-    manual_ts = pd.Timestamp(manual_regime_time) if enable_manual_regime else None
-    bear_start_ts = None        # 进入熊市的时间戳
-    p6_trial_done = False       # 同一段 P6 形态内只试探一次，形态离开 P6 即重置
 
     entry_system = None
     entry_pattern = 0
     entry_atr_val = 0.0
     entry_price_first = 0.0
     entry_mult_val = 1.0
-    entry_time_ts = None        # 底仓入场时间戳，用于形态切换平仓的最短持仓天数判定
+    entry_time_ts = None        # 底仓信号K线时间戳（对齐 Pine entry_time_ms），用于形态切换平仓的最短持仓天数判定
 
     long_stop = np.nan
     long_trail = False
@@ -408,24 +379,18 @@ def execute(df, parameters):
     short_trail = False
     short_trail_just = False
 
-    pyramid_long_cnt = 0
-    pyramid_short_cnt = 0
+    pyramid_count = 0
 
-    p2_ready = False
-    p3_ready = False
-    p5_ready = False
+    dip_ready = False           # P2/P3/P4 已向下突破 S2 下轨，等 P2/P3 的 MACD 金叉反转做多
     has_p1 = False
-    has_p4 = False
+    has_p4 = False              # 持空期间是否到达过 P4（对齐 Pine has_reached_p4）
 
     cur_pat = 0   # 0 = 形态未定：MA 预热期六个条件全不成立，初值为 1 会让开局凭空显示成 P1
 
     # 加仓 pending：避免当根K线用 next_open 更新 pos_avg 后立刻影响同根止损判断（未来函数漏洞）
-    _pending_add_qty_long  = 0.0
-    _pending_add_qty_short = 0.0
-    _pending_add_px_long   = 0.0
-    _pending_add_px_short  = 0.0
-    _pending_add_sig_long  = 0.0   # 加仓信号K线收盘价（对齐 Pine 预挂止损用 close 估算新均价）
-    _pending_add_sig_short = 0.0
+    pending_add_qty  = 0.0
+    pending_add_price   = 0.0
+    pending_add_signal_price  = 0.0   # 加仓信号K线收盘价（对齐 Pine 预挂止损用 close 估算新均价）
     # Price SL 挂单基准：TV 的 strategy.exit 是上一根收盘提交的，盘中监控价位用
     # 上一根收盘时的均价；加仓当根盘中仍挂旧均价的止损单，下一根才换新均价
     prev_avg = 0.0
@@ -458,24 +423,34 @@ def execute(df, parameters):
             return float(q * close[sel].sum() * funding_rate_pct_8h / 100 * _bar_hours / 8)
         return 0.0
 
-    def _calc_qty(atr_v, m, equity):
+    def _calc_qty(atr_v, m, equity, stop_mult=None):
         """仓位计算。equity 对齐 TV strategy.equity（已实现 + 未实现浮盈），
         入场时无持仓 equity=cash，加仓时必须加上当前浮盈，否则加仓单偏小。"""
         if fixed_qty is not None:
             return fixed_qty
         account_equity = real_capital if use_real_capital else equity
         risk_amt = account_equity * base_risk_percent / 100 * m
-        stop_dist = max(atr_v * atr_mult_init, 0.01)
+        # stop_mult：空单传 atr_mult_init_short；不传 = 多单/加仓用 atr_mult_init
+        stop_dist = max(atr_v * (atr_mult_init if stop_mult is None else stop_mult), 0.01)
         raw = risk_amt / stop_dist
         q = np.floor(raw / qty_step + 1e-9) * qty_step
         q = round(float(q), 6)
         return 0.0 if q < min_qty else q
 
+    def _cap(q, held, eq):
+        """最大仓位上限（对齐 Pine cap_qty）：按信号K线收盘价估算，整笔持仓名义价值 ≤ 本金 × max_notional_mult。"""
+        if max_notional_mult <= 0:
+            return q
+        cap_base = real_capital if use_real_capital else eq
+        room = max(max_notional_mult * cap_base / cl - held, 0.0)
+        room = np.floor(room / qty_step + 1e-9) * qty_step
+        return round(float(min(q, room)), 6)
+
     def _hard_stop(is_long, avg, qty, has_add, risk_unit):
         """盘中硬止损价（对齐 Pine hard_stop）：百分比止损与封顶线取离均价更近者。
         有加仓用加仓封顶 add_cap_r，未加仓用底仓封顶 base_cap_r。返回 (止损价, 出场信号名)。"""
         d = -1.0 if is_long else 1.0
-        sl = avg * (1 + d * realtime_stop_pct / 100)
+        sl = avg * (1 + d * (realtime_stop_pct if is_long else realtime_stop_pct_short) / 100)
         kind = 'Price SL'
         cap_r = (add_cap_r if enable_add_cap else None) if has_add else (base_cap_r if enable_base_cap else None)
         if cap_r is not None and qty > 0:
@@ -515,8 +490,7 @@ def execute(df, parameters):
         返回总 PnL，用于更新 cash 和后续过滤器状态。
         """
         total_pnl = 0.0
-        _base_pnl_box[0] = 0.0   # 底仓那一笔的 PnL，供 P6 试探转牛裁决（加仓不计入）
-        for _leg_i, leg in enumerate(_open_legs):
+        for leg in _open_legs:
             ep = float(leg['entry_px']); ex = float(exit_px); q = float(leg['qty'])
             if direction_str == 'Long':
                 gross = (ex - ep) * q
@@ -529,8 +503,6 @@ def execute(df, parameters):
             _funding = _leg_funding(leg['entry_ts'], exit_ts, q)
             pnl = gross - leg_fees - (_funding if direction_str == 'Long' else -_funding)
             total_pnl += pnl
-            if _leg_i == 0:
-                _base_pnl_box[0] = pnl
             _strategy_trades.append({
                 'Entry Timestamp': str(leg['entry_ts']),
                 'Exit Timestamp':  str(exit_ts),
@@ -595,47 +567,6 @@ def execute(df, parameters):
         elif h1 == 1  and h2 == -1 and lt: cur_pat = 5
         elif h1 == 1  and h2 == 1  and lt: cur_pat = 6
 
-        # 牛熊过滤（对齐 Pine）：这里只做起点强制置位。
-        # 熊→牛的两条路径都要求"真正开出多单"，不再有凭形态或通道排列的自动切换：
-        #   路径①：熊市中 P1 形态开出突破多单 → 当场转牛（见「做多入场」）
-        #   路径②：熊市满设定天数后 P6 开出试探多单，且该单底仓盈利平仓 → 转牛（见各平仓出口）
-        if enable_regime:
-            _ts = idx[i]
-            _start_ok = (start_ts is None) or (_ts >= start_ts)
-            if (not regime_initialized) and _start_ok:
-                regime_initialized = True
-                # '自动'：按当根均线排列判定。c1_gt_c2（形态P1/P2/P3）=牛市，
-                # c1_lt_c2（形态P4/P5/P6）=熊市，两者都不成立（MA预热期形态未定）按熊市处理
-                _start_bull = (initial_regime == "牛市") or \
-                              (initial_regime == "自动" and bool(gt))
-                bull = _start_bull
-                bear = not _start_bull
-                p6_locked = False
-                regime_test = None
-                bear_start_ts = None if _start_bull else _ts
-
-            # 手动切换（对齐 Pine）：到达设定时间的第一根K线直接置位一次，不需要任何单子确认。
-            # 放在起点置位之后，避免被起始状态覆盖。
-            if enable_manual_regime and (not manual_done) and _start_ok \
-                    and manual_ts is not None and _ts >= manual_ts:
-                manual_done = True
-                _manual_bull = (manual_regime != "熊市")
-                bull = _manual_bull
-                bear = not _manual_bull
-                p6_locked = False
-                regime_test = None
-                p6_trial_done = False
-                # 手动切熊时熊市计时从这一刻重新起算；切牛则清空计时
-                bear_start_ts = None if _manual_bull else _ts
-
-        # P6 试探做多：同一段 P6 形态内只试探一次，形态离开 P6 即重置（对齐 Pine p6_trial_done）
-        if cur_pat != 6:
-            p6_trial_done = False
-
-        # P6做空锁定解锁
-        if p6_locked and cur_pat == 4:
-            p6_locked = False
-
         # OBV 过滤
         obv_v = obv_osc.iloc[i]
         obv_long_ok  = (not enable_obv) or (obv_v > 0)
@@ -649,45 +580,41 @@ def execute(df, parameters):
         s2_bs = (not np.isnan(s2l)) and (not np.isnan(s2l_prev)) and cl < s2l and cl_prev >= s2l_prev
 
         mg = macd_golden.iloc[i]
-        md = macd_death.iloc[i]
 
         # MACD 就绪更新
-        if cur_pat not in (2, 3): p2_ready = False; p3_ready = False
-        if cur_pat in (2, 3) and (not np.isnan(s2l)) and cl < s2l:
-            p2_ready = True; p3_ready = True
-        if cur_pat not in (5, 6): p5_ready = False
-        if cur_pat in (5, 6) and s2_bl:
-            p5_ready = True
+        # P2/P3/P4：收盘跌破 S2 下轨（向下突破）即就绪，等 P2/P3 金叉做多（P4 不做多）；三个形态之间跨形态接力，离开即清除（对齐 Pine）
+        in_dip_zone = cur_pat in (2, 3, 4)
+        if not in_dip_zone: dip_ready = False
+        if in_dip_zone and (not np.isnan(s2l)) and cl < s2l:
+            dip_ready = True
 
         # Price SL 挂单基准：先记录上一根收盘时的均价，再做加仓 pending 更新
         prev_avg = pos_avg
         # 加仓封顶止损也按上一根收盘时的状态计算（对齐 Pine：strategy.exit 在上一根收盘提交）：
         #   数量 = 上一根收盘时的持仓（尚未成交的加仓不算）；加仓次数 = 上一根已计入的次数
-        prev_qty = abs(pos) - _pending_add_qty_long - _pending_add_qty_short
-        prev_add_cnt = pyramid_long_cnt if pos > 0 else (pyramid_short_cnt if pos < 0 else 0)
+        prev_qty = abs(pos) - pending_add_qty
+        prev_add_cnt = pyramid_count
         if use_real_capital:
             prev_risk_unit = real_capital * base_risk_percent / 100
         else:
             _prev_unreal = (cl_prev - prev_avg) * prev_qty * (1 if pos > 0 else -1) if pos != 0 else 0.0
             prev_risk_unit = (cash + _prev_unreal) * base_risk_percent / 100
         # 预挂（对齐 Pine enable_pre_stop）：上一根刚挂了加仓单，本根盘中止损按「预期新均价、新数量」
-        _pq = _pending_add_qty_long + _pending_add_qty_short
+        _pq = pending_add_qty
         if enable_pre_stop and _pq > 0 and prev_qty > 0:
-            _psig = _pending_add_sig_long if _pending_add_qty_long > 0 else _pending_add_sig_short
+            _psig = pending_add_signal_price
             prev_avg = (prev_avg * prev_qty + _psig * _pq) / (prev_qty + _pq)
             prev_qty = prev_qty + _pq
         # 上一根K线 pending 的加仓，在本根K线开盘后正式更新均价（避免未来函数）
-        if _pending_add_qty_long > 0 and pos > 0:
-            pos_avg = (pos_avg * (pos - _pending_add_qty_long) + _pending_add_px_long * _pending_add_qty_long) / pos
-            if use_breakeven and long_trail:
-                long_stop = max(long_stop, pos_avg)
-            _pending_add_qty_long = 0.0
-        if _pending_add_qty_short > 0 and pos < 0:
-            pos_avg = (pos_avg * (abs(pos) - _pending_add_qty_short) + _pending_add_px_short * _pending_add_qty_short) / abs(pos)
-            # 对齐 Pine 空头加仓后保本：止损下移到新均价（旧版漏了这一步，空头加仓时与 TV 不一致）
-            if use_breakeven and short_trail:
-                short_stop = min(short_stop, pos_avg)
-            _pending_add_qty_short = 0.0
+        if pending_add_qty > 0:
+            total_qty = abs(pos)
+            pos_avg = (pos_avg * (total_qty - pending_add_qty) + pending_add_price * pending_add_qty) / total_qty
+            if use_breakeven:
+                if pos > 0 and long_trail:
+                    long_stop = max(long_stop, pos_avg)
+                elif pos < 0 and short_trail:
+                    short_stop = min(short_stop, pos_avg)
+            pending_add_qty = 0.0
         # 注：旧版有 _trade_total_qty/_trade_entry_price 全局聚合，新版改为 _open_legs，
         # 每条腿在 _close_legs 内独立结算，无需全局更新
 
@@ -703,8 +630,7 @@ def execute(df, parameters):
             exit_pat = enable_p1_switch_exit and has_p1 and cur_pat != 1 and _switch_aged
             # 通道反向突破平多：收盘跌破最低价下轨（对齐 Pine exit_long_channel）
             _ce_low = s2l
-            exit_chan = enable_channel_exit and channel_exit_long and \
-                        (not np.isnan(_ce_low)) and cl < _ce_low
+            exit_chan = enable_channel_exit and (not np.isnan(_ce_low)) and cl < _ce_low
             is_fill_bar = (i == entry_fill_i)
 
             # Price SL：TV 的 strategy.exit 在上一根收盘提交，本根盘中按上一根的基准价位监控。
@@ -720,30 +646,16 @@ def execute(df, parameters):
                 fill = _record(idx[i], min(open_.iloc[i], rt_stop_long), pos, -1)
                 pnl = _close_legs('Long', idx[i], fill, rt_kind)
                 cash += pnl
-                if enable_regime and regime_test is not None:
-                    if regime_test == 'P4_bear_test':
-                        if pnl > 0 or entry_system == 'S2':
-                            bull = False; bear = True
-                            # 熊市计时从进入熊市这一刻起算（对齐 Pine）
-                            bear_start_ts = idx[i]
-                    elif regime_test == 'P6_bull_test':
-                        # 熊→牛路径②：只认底仓那一笔盈亏，加仓单不参与裁决（对齐 Pine base_trade_profit）
-                        if _base_pnl_box[0] > 0:
-                            bull = True; bear = False
-                            p6_locked = False; bear_start_ts = None
-                    regime_test = None
                 pos = 0.0; pos_avg = 0.0
                 long_stop = np.nan; long_trail = False; long_trail_just = False
                 entry_pattern = 0; entry_system = None
-                has_p1 = False; has_p4 = False
-                # TV 的 position_closed 清全部 4 个 ready 标志，且清理发生在 ready
-                # 更新段之前——盘中出场当根若再次满足 ready 条件要立即重新置位
-                p2_ready = False; p3_ready = False; p5_ready = False
-                if cur_pat in (2, 3) and (not np.isnan(s2l)) and cl < s2l:
-                    p2_ready = True; p3_ready = True
-                if cur_pat in (5, 6) and s2_bl:
-                    p5_ready = True
-                pyramid_long_cnt = 0; _pending_add_qty_long = 0.0
+                has_p1 = False
+                # TV 的 position_closed 清就绪标志，且清理发生在就绪更新段之前——
+                # 盘中出场当根若再次满足就绪条件要立即重新置位
+                dip_ready = False
+                if in_dip_zone and (not np.isnan(s2l)) and cl < s2l:
+                    dip_ready = True
+                pyramid_count = 0; pending_add_qty = 0.0
                 _open_legs = []
                 entry_time_ts = None
                 # 不 continue：TV 中本根收盘已无持仓，可立即生成新入场信号
@@ -761,50 +673,13 @@ def execute(df, parameters):
                             long_stop = max(long_stop, new_s)
 
                     # 已加仓、非保本分支：止损常规上移，放在收盘止损判断与加仓之前（对齐 Pine 前移后的位置）
-                    if pyramid_long_cnt > 0 and long_trail and not long_trail_just and not use_breakeven:
+                    if pyramid_count > 0 and long_trail and not long_trail_just and not use_breakeven:
                         new_s = max(cl - atr_v * atr_mult_long_trail, entry_price_first)
                         long_stop = max(long_stop, new_s)
-
-                    # 加仓（加仓单下一根开盘成交；均价 pending 避免未来函数）
-                    # 触发方式按底仓形态选（见参数区 add_mode）；本根已触发任何平仓（形态/通道/ATR止损）时都不加
-                    _am = add_mode.get(entry_pattern, ADD_ACT)
-                    _stop_now = (not np.isnan(long_stop)) and cl < long_stop
-                    _no_exit = not exit_pat and not exit_chan and not _stop_now
-                    if _am == ADD_ACT:
-                        _add_trig_long = long_trail_just and _no_exit
-                    elif _am == ADD_BRK:
-                        _add_trig_long = long_trail and (not np.isnan(s2h)) and cl > s2h and _no_exit
-                    elif _am == ADD_TREND:
-                        _add_trig_long = long_trail and cur_pat == 1 and _no_exit
-                    else:
-                        _add_trig_long = False
-                    if pyramid_enable and pyramid_max_long > 0 and pyramid_long_cnt < pyramid_max_long and _add_trig_long:
-                        equity_now = cash + (cl - pos_avg) * pos
-                        if mult_p7 is not None:
-                            # P7 统一算法：绝对倍数一步算出，与底仓形态无关（对齐 Pine）
-                            add_q = _calc_qty(atr_v, mult_p7, equity_now)
-                        else:
-                            base_q = _calc_qty(atr_v, entry_mult_val, equity_now)
-                            add_q = round(base_q * pyramid_mult // 0.001 * 0.001, 6)
-                        if add_q >= 0.001:
-                            pyramid_long_cnt += 1
-                            fill = _record(next_ts, next_open, add_q, 1)
-                            pos += add_q
-                            _pending_add_qty_long = add_q
-                            _pending_add_px_long = fill
-                            _pending_add_sig_long = cl
-                            _open_legs.append({
-                                'entry_ts': next_ts,
-                                'entry_px': fill,
-                                'qty':      add_q,
-                                'signal':   f"Scale-in Long {pyramid_long_cnt}",
-                            })
-
 
                 # 收盘止损判断（TV 用 strategy.close_all()，在下一根开盘成交；追踪激活当根也判断）
                 hit_init_sl  = (not long_trail) and (not np.isnan(long_stop)) and cl < long_stop
                 hit_trail_sl = long_trail and (not np.isnan(long_stop)) and cl < long_stop
-                long_trail_just = False
                 if exit_pat or exit_chan or hit_init_sl or hit_trail_sl:
                     if exit_pat:
                         exit_signal = 'P1 Pattern Switch Exit Long'
@@ -817,30 +692,18 @@ def execute(df, parameters):
                     fill = _record(next_ts, next_open, pos, -1)
                     pnl = _close_legs('Long', next_ts, fill, exit_signal)
                     cash += pnl
-                    if enable_regime and regime_test is not None:
-                        if regime_test == 'P4_bear_test':
-                            if pnl > 0 or entry_system == 'S2':
-                                bull = False; bear = True
-                                # 熊市计时从进入熊市这一刻起算（对齐 Pine）
-                                bear_start_ts = idx[i]
-                        elif regime_test == 'P6_bull_test':
-                            # 熊→牛路径②：只认底仓那一笔盈亏，加仓单不参与裁决（对齐 Pine base_trade_profit）
-                            if _base_pnl_box[0] > 0:
-                                bull = True; bear = False
-                                p6_locked = False; bear_start_ts = None
-                        regime_test = None
                     pos = 0.0; pos_avg = 0.0
                     long_stop = np.nan; long_trail = False; long_trail_just = False
                     entry_pattern = 0; entry_system = None
-                    has_p1 = False; has_p4 = False
-                    # TV position_closed 清全部 4 个 ready；下根循环开头会按条件重演
-                    p2_ready = False; p3_ready = False; p5_ready = False
-                    pyramid_long_cnt = 0; _pending_add_qty_long = 0.0
+                    has_p1 = False
+                    # TV position_closed 清就绪标志；下根循环开头会按条件重演
+                    dip_ready = False
+                    pyramid_count = 0; pending_add_qty = 0.0
                     _open_legs = []
                     entry_time_ts = None
                     continue
 
-        # ── 当前持空 ──────────────────────────────────────────────────────
+        # ── 当前持空（P4 空单） ──────────────────────────────
         elif pos < 0:
             if cur_pat == 4: has_p4 = True
             _switch_aged = (
@@ -850,8 +713,7 @@ def execute(df, parameters):
             exit_pat = enable_p4_switch_exit and has_p4 and cur_pat != 4 and _switch_aged
             # 通道反向突破平空：收盘升破最高价上轨（对齐 Pine exit_short_channel）
             _ce_high = s2h
-            exit_chan = enable_channel_exit and channel_exit_short and \
-                        (not np.isnan(_ce_high)) and cl > _ce_high
+            exit_chan = enable_channel_exit and (not np.isnan(_ce_high)) and cl > _ce_high
             is_fill_bar = (i == entry_fill_i)
 
             # Price SL：同多头（上一根基准、进场成交根按预挂、盘中优先）
@@ -861,38 +723,23 @@ def execute(df, parameters):
                 rt_stop_short, rt_kind = _hard_stop(False, prev_avg, prev_qty, prev_add_cnt > 0, prev_risk_unit)
             hit_rt_sl = enable_rt_stop and (enable_pre_stop or not is_fill_bar) and hi >= rt_stop_short
             if hit_rt_sl:
+                # 开盘已高于止损价则按开盘价成交（gap），成交价再加滑点
                 fill = _record(idx[i], max(open_.iloc[i], rt_stop_short), abs(pos), 1)
-                pnl = _close_legs('Short', idx[i], fill, rt_kind)
-                cash += pnl
-                if enable_regime and regime_test is not None:
-                    if regime_test == 'P4_bear_test':
-                        if pnl > 0 or entry_system == 'S2':
-                            bull = False; bear = True
-                            # 熊市计时从进入熊市这一刻起算（对齐 Pine）
-                            bear_start_ts = idx[i]
-                    elif regime_test == 'P6_bull_test':
-                        # 熊→牛路径②：只认底仓那一笔盈亏，加仓单不参与裁决（对齐 Pine base_trade_profit）
-                        if _base_pnl_box[0] > 0:
-                            bull = True; bear = False
-                            p6_locked = False; bear_start_ts = None
-                    regime_test = None
-                if bear and entry_pattern == 5 and pnl <= 0:
-                    p6_locked = True
+                cash += _close_legs('Short', idx[i], fill, rt_kind)
                 pos = 0.0; pos_avg = 0.0
                 short_stop = np.nan; short_trail = False; short_trail_just = False
                 entry_pattern = 0; entry_system = None
-                has_p1 = False; has_p4 = False
-                # 同多头：全清 4 个 ready 并按本根条件重演（TV 清理在 ready 更新段之前）
-                p2_ready = False; p3_ready = False; p5_ready = False
-                if cur_pat in (2, 3) and (not np.isnan(s2l)) and cl < s2l:
-                    p2_ready = True; p3_ready = True
-                if cur_pat in (5, 6) and s2_bl:
-                    p5_ready = True
-                pyramid_short_cnt = 0; _pending_add_qty_short = 0.0
+                has_p4 = False
+                # 同多头：TV position_closed 清就绪标志，并按本根条件重新置位
+                dip_ready = False
+                if in_dip_zone and (not np.isnan(s2l)) and cl < s2l:
+                    dip_ready = True
+                pyramid_count = 0; pending_add_qty = 0.0
                 _open_legs = []
                 entry_time_ts = None
                 # 不 continue：本根收盘可立即生成新入场信号
             else:
+                # ATR 追踪止损更新（进场成交根只设初始止损，下一根才开始追踪）
                 if not is_fill_bar:
                     profit_short = pos_avg - lo
                     if enable_trailing:
@@ -903,49 +750,12 @@ def execute(df, parameters):
                         if short_trail and not short_trail_just:
                             new_s = cl + atr_v * atr_mult_short_trail
                             short_stop = min(short_stop, new_s)
+                    if pyramid_count > 0 and short_trail and not short_trail_just and not use_breakeven:
+                        short_stop = min(short_stop, cl + atr_v * atr_mult_short_trail, entry_price_first)
 
-                    # 已加仓、非保本分支：止损常规下移，放在收盘止损判断与加仓之前（与多头对称）
-                    if pyramid_short_cnt > 0 and short_trail and not short_trail_just and not use_breakeven:
-                        new_s = min(cl + atr_v * atr_mult_short_trail, entry_price_first)
-                        short_stop = min(short_stop, new_s)
-
-                    # 加仓（空头，均价 pending 避免未来函数；触发方式同多头，突破=收盘跌破前144根最低价）
-                    _am = add_mode.get(entry_pattern, ADD_ACT)
-                    _stop_now = (not np.isnan(short_stop)) and cl > short_stop
-                    _no_exit = not exit_pat and not exit_chan and not _stop_now
-                    if _am == ADD_ACT:
-                        _add_trig_short = short_trail_just and _no_exit
-                    elif _am == ADD_BRK:
-                        _add_trig_short = short_trail and (not np.isnan(s2l)) and cl < s2l and _no_exit
-                    elif _am == ADD_TREND:
-                        _add_trig_short = short_trail and cur_pat == 4 and _no_exit
-                    else:
-                        _add_trig_short = False
-                    if pyramid_enable and pyramid_max_short > 0 and pyramid_short_cnt < pyramid_max_short and _add_trig_short:
-                        equity_now = cash + (pos_avg - cl) * abs(pos)
-                        if mult_p7 is not None:
-                            # 与多头加仓同一套算法（对齐 Pine）
-                            add_q = _calc_qty(atr_v, mult_p7, equity_now)
-                        else:
-                            base_q = _calc_qty(atr_v, entry_mult_val, equity_now)
-                            add_q = round(base_q * pyramid_mult // 0.001 * 0.001, 6)
-                        if add_q >= 0.001:
-                            pyramid_short_cnt += 1
-                            fill = _record(next_ts, next_open, add_q, -1)
-                            pos -= add_q
-                            _pending_add_qty_short = add_q
-                            _pending_add_px_short = fill
-                            _pending_add_sig_short = cl
-                            _open_legs.append({
-                                'entry_ts': next_ts,
-                                'entry_px': fill,
-                                'qty':      add_q,
-                                'signal':   f"Scale-in Short {pyramid_short_cnt}",
-                            })
-
+                # 收盘止损判断（下一根开盘成交；追踪激活当根也判断）
                 hit_init_sl  = (not short_trail) and (not np.isnan(short_stop)) and cl > short_stop
                 hit_trail_sl = short_trail and (not np.isnan(short_stop)) and cl > short_stop
-                short_trail_just = False
                 if exit_pat or exit_chan or hit_init_sl or hit_trail_sl:
                     if exit_pat:
                         exit_signal = 'P4 Pattern Switch Exit Short'
@@ -956,144 +766,126 @@ def execute(df, parameters):
                     else:
                         exit_signal = 'ATR SL'
                     fill = _record(next_ts, next_open, abs(pos), 1)
-                    pnl = _close_legs('Short', next_ts, fill, exit_signal)
-                    cash += pnl
-                    if enable_regime and regime_test is not None:
-                        if regime_test == 'P4_bear_test':
-                            if pnl > 0 or entry_system == 'S2':
-                                bull = False; bear = True
-                                # 熊市计时从进入熊市这一刻起算（对齐 Pine）
-                                bear_start_ts = idx[i]
-                        elif regime_test == 'P6_bull_test':
-                            # 熊→牛路径②：只认底仓那一笔盈亏，加仓单不参与裁决（对齐 Pine base_trade_profit）
-                            if _base_pnl_box[0] > 0:
-                                bull = True; bear = False
-                                p6_locked = False; bear_start_ts = None
-                        regime_test = None
-                    if bear and entry_pattern == 5 and pnl <= 0:
-                        p6_locked = True
+                    cash += _close_legs('Short', next_ts, fill, exit_signal)
                     pos = 0.0; pos_avg = 0.0
                     short_stop = np.nan; short_trail = False; short_trail_just = False
                     entry_pattern = 0; entry_system = None
-                    has_p1 = False; has_p4 = False
-                    # TV position_closed 清全部 4 个 ready；下根循环开头会按条件重演
-                    p2_ready = False; p3_ready = False; p5_ready = False
-                    pyramid_short_cnt = 0; _pending_add_qty_short = 0.0
+                    has_p4 = False
+                    # TV position_closed 清就绪标志；下根循环开头会按条件重演
+                    dip_ready = False
+                    pyramid_count = 0; pending_add_qty = 0.0
                     _open_legs = []
                     entry_time_ts = None
                     continue
 
+        # 已触发平仓的分支不会进入这里加仓。多空共用仓位上限和加仓次数。
+        if pos != 0 and not is_fill_bar and pyramid_enable and pyramid_count < pyramid_max_count:
+            is_long = pos > 0
+            mode = add_mode.get(entry_pattern, ADD_OFF)
+            trail_active = long_trail if is_long else short_trail
+            add_trigger = False
+            if mode == ADD_ACT:
+                add_trigger = long_trail_just if is_long else short_trail_just
+            elif mode == ADD_BRK:
+                add_trigger = trail_active and (cl > s2h if is_long else cl < s2l)
+            elif mode == ADD_TREND:
+                add_trigger = trail_active and cur_pat == (1 if is_long else 4)
+
+            if add_trigger:
+                equity_now = cash + (cl - pos_avg) * pos
+                stop_mult = atr_mult_init if is_long else atr_mult_init_short
+                add_qty = _cap(_calc_qty(atr_v, mult_p9, equity_now, stop_mult), abs(pos), equity_now)
+                if add_qty >= min_qty:
+                    direction = 1 if is_long else -1
+                    fill = _record(next_ts, next_open, add_qty, direction)
+                    pyramid_count += 1
+                    pos += direction * add_qty
+                    pending_add_qty = add_qty
+                    pending_add_price = fill
+                    pending_add_signal_price = cl
+                    _open_legs.append({
+                        'entry_ts': next_ts,
+                        'entry_px': fill,
+                        'qty':      add_qty,
+                        'signal':   "Scale-in Long-P9" if is_long else "Scale-in Short-P9",
+                    })
+
+        long_trail_just = False
+        short_trail_just = False
         # ── 入场信号（无持仓时） ───────────────────────────────────────────
         if pos == 0.0:
             signal_long = None
             signal_short = None
 
-            if enable_regime:
-                if bull:
-                    if cur_pat in (1, 6):
-                        if s2_bl: signal_long = 'S2'
-                    if cur_pat in (2, 3):
-                        if (cur_pat == 2 and p2_ready) or (cur_pat == 3 and p3_ready):
-                            if mg and signal_long is None: signal_long = 'MACD'
-                    if cur_pat == 4:
-                        if s2_bs: signal_short = 'S2'
-                elif bear:
-                    # 熊→牛路径①：P1 形态走上轨突破做多，成交即转牛（对齐 Pine）
-                    # 这里用 cl > s2h 的状态判定而非 crossover：均线滞后十余根才翻成 P1，
-                    # 要求"突破那一根"和"形态成立那一根"同根会导致永远触发不了
-                    if cur_pat == 1:
-                        if (not np.isnan(s2h)) and cl > s2h: signal_long = 'S2'
-                    # 熊→牛路径②：深熊末期 P6 试探做多，底仓盈利平仓才转牛
-                    _p6_trial_unlocked = (
-                        enable_p6_bull_switch and (bear_start_ts is not None)
-                        and ((idx[i] - bear_start_ts).total_seconds() >= p6_bull_bear_days * 86400)
-                    )
-                    if _p6_trial_unlocked and cur_pat == 6 and not p6_trial_done:
-                        if (not np.isnan(s2h)) and cl > s2h: signal_long = 'S2'
-                    if cur_pat == 4:
-                        if s2_bs: signal_short = 'S2'
-                    # 同根已生成多单信号时做空让位，避免多空对冲下单（对齐 Pine）
-                    # 仅 P5 做空；就绪标记仍在 P5/P6 两形态下记录，保留跨形态接力
-                    if cur_pat == 5 and p5_ready and md and not p6_locked:
-                        if signal_short is None and signal_long is None: signal_short = 'MACD'
-            else:
-                if cur_pat in (1, 6):
-                    if s2_bl: signal_long = 'S2'
-                if cur_pat in (2, 3):
-                    if (cur_pat == 2 and p2_ready) or (cur_pat == 3 and p3_ready):
-                        if mg and signal_long is None: signal_long = 'MACD'
-                if cur_pat == 4:
-                    if s2_bs: signal_short = 'S2'
+            # 1. 突破做多（P1/P5/P6）：收盘向上突破 S2 上轨
+            if cur_pat in (1, 5, 6) and s2_bl:
+                signal_long = 'S2'
+            # 2. 突破反转做多（P2/P3）：先向下突破 S2 下轨，再 MACD 金叉确认反转（P4 不做多）
+            if enable_reversal_long and cur_pat in (2, 3) and dip_ready:
+                if mg and signal_long is None: signal_long = 'MACD'
+            # 3. 向下突破做空（P4 只做空）：收盘向下突破 S2 下轨
+            if enable_p4_short and cur_pat == 4 and s2_bs:
+                signal_short = 'S2'
 
-            # OBV 过滤（对齐 Pine）：突破信号豁免、只有 MACD 接力单（P2/P3做多、P5做空）
-            # 受振荡器约束。豁免按信号各自判定，避免多空同根互相污染豁免状态。
+            # OBV 过滤（对齐 Pine）：只约束反转做多（MACD），突破单豁免
             if not obv_long_ok and not (obv_breakout_exempt and signal_long is not None and signal_long != "MACD"):
                 signal_long = None
             if not obv_short_ok and not (obv_breakout_exempt and signal_short is not None and signal_short != "MACD"):
                 signal_short = None
-            # 实盘时间窗过滤（对齐 Pine in_trade_window：信号K线早于 start_date 不入场）
+            # 分年验证用：start_date 之前不入场（正常回测 start_ts 为空，不起作用）
             if start_ts is not None and idx[i] < start_ts:
                 signal_long = None
                 signal_short = None
 
             # 做多入场（TV 在信号K线收盘确认，下一根开盘成交）
             if signal_long:
-                m = mult.get((cur_pat, True), 1.0)
-                qty = _calc_qty(atr_v, m, cash)
+                # 对齐 Pine：出了入场信号就清反转就绪标志（倍数为 0、数量为 0 不下单时也清）
+                dip_ready = False
+                long_pat = cur_pat
+                m = mult.get((long_pat, True), 1.0)
+                qty = _cap(_calc_qty(atr_v, m, cash), 0.0, cash)
                 if qty >= min_qty:
                     fill = _record(next_ts, next_open, qty, 1)
                     pos = qty; pos_avg = fill
-                    entry_system = signal_long; entry_pattern = cur_pat
+                    entry_system = signal_long; entry_pattern = long_pat
                     entry_atr_val = atr_v; entry_mult_val = m
                     entry_fill_i = i + 1
                     long_stop = fill - atr_v * atr_mult_init
                     long_trail = False; long_trail_just = False
-                    has_p1 = (cur_pat == 1)
-                    p2_ready = False; p3_ready = False
+                    has_p1 = (long_pat == 1)
                     # TV 的 entry_price_first 用信号K线收盘价（仅 use_breakeven=False 时作止损下限）
-                    pyramid_long_cnt = 0; entry_price_first = cl
+                    pyramid_count = 0; entry_price_first = cl
                     _open_legs = [{
                         'entry_ts': next_ts,
                         'entry_px': fill,
                         'qty':      qty,
-                        'signal':   f"{signal_long} Long-P{cur_pat}",
+                        'signal':   f"{signal_long} Long-P{long_pat}",
                     }]
-                    entry_time_ts = next_ts
-                    # 牛熊切换只认"真正成交的单"，所以这段放在 qty >= min_qty 之内（对齐 Pine）
-                    if enable_regime and bear:
-                        if cur_pat == 1:
-                            # 熊→牛路径①：P1 突破多单成交 → 当场转牛，不等盈亏
-                            bull = True; bear = False
-                            p6_locked = False; regime_test = None; bear_start_ts = None
-                        elif cur_pat == 6:
-                            # 熊→牛路径②：P6 试探多单挂标记，等平仓时按底仓盈亏裁决
-                            regime_test = 'P6_bull_test'
-                            p6_trial_done = True
+                    # 对齐 Pine entry_time_ms：记信号K线时间（成交在下一根），最短持仓天数从信号K线起算
+                    entry_time_ts = idx[i]
 
-            # 做空入场（TV 在信号K线收盘确认，下一根开盘成交）
+            # 做空入场（只有 P4；TV 在信号K线收盘确认，下一根开盘成交）
             elif signal_short:
                 m = mult.get((cur_pat, False), 1.0)
-                qty = _calc_qty(atr_v, m, cash)
+                qty = _cap(_calc_qty(atr_v, m, cash, atr_mult_init_short), 0.0, cash)
                 if qty >= min_qty:
                     fill = _record(next_ts, next_open, qty, -1)
                     pos = -qty; pos_avg = fill
                     entry_system = signal_short; entry_pattern = cur_pat
                     entry_atr_val = atr_v; entry_mult_val = m
                     entry_fill_i = i + 1
-                    short_stop = fill + atr_v * atr_mult_init
+                    short_stop = fill + atr_v * atr_mult_init_short
                     short_trail = False; short_trail_just = False
                     has_p4 = (cur_pat == 4)
-                    p5_ready = False
-                    pyramid_short_cnt = 0; entry_price_first = cl
+                    pyramid_count = 0
+                    entry_price_first = cl
                     _open_legs = [{
                         'entry_ts': next_ts,
                         'entry_px': fill,
                         'qty':      qty,
                         'signal':   f"{signal_short} Short-P{cur_pat}",
                     }]
-                    entry_time_ts = next_ts
-                    if enable_regime and bull and cur_pat == 4:
-                        regime_test = 'P4_bear_test'
+                    entry_time_ts = idx[i]
 
 
     # 强制平仓（回测结束，用最后一根收盘价；对齐 TV 敞口交易：不加滑点、不扣出场手续费）

@@ -1,11 +1,11 @@
 """
 海龟 SSL 双系统 6形态 形态倍数全 1.0 策略 — VectorBT 格式
-基于 TurtleSslDualStrategy 复制，唯一区别：形态仓位倍数（P1~P7）全部 1.0，
+基于 TurtleSslDualStrategy 复制，唯一区别：形态仓位倍数（P1~P6/P9）全部 1.0，
 不做形态差异化仓位管理（主策略是凯利收缩后的差异化倍数）。
 
 用途：检验「形态差异化仓位管理」是否带来真实收益——本策略是全 1.0 基准，对照主策略的差异化倍数。
 - 信号逻辑、ATR 动态仓位、加仓、止损体系与主策略 100% 一致
-- 仅形态倍数 mult_p1_l ~ mult_p7 统一为 1.0
+- 仅形态倍数 mult_p1_l ~ mult_p6 / mult_p9 统一为 1.0
 
 调参建议：
   system1_period 20~80, system2_period 100~200
@@ -182,10 +182,10 @@ def execute(df, parameters):
     pyramid_enable       = _bool_param(p.get("pyramid_enable"), True)
     pyramid_max_long     = int(p.get("pyramid_max_count_long", 1))
     pyramid_max_short    = int(p.get("pyramid_max_count_short", 0))
-    # 加仓统一按 P7 形态：绝对倍数，与底仓形态无关（对齐 Pine mult_p7）
-    # 兼容旧参数名 pyramid_mult_u2：仅在未传 mult_p7 时作为相对倍数回退
-    _mult_p7_raw         = p.get("mult_p7", None)
-    mult_p7              = float(_mult_p7_raw) if _mult_p7_raw is not None else 1.0
+    # 加仓统一按 P9 形态：绝对倍数，与底仓形态无关（对齐 Pine mult_p9）
+    # 兼容旧参数名 mult_p7 / mult_P9 / pyramid_mult_u2
+    _mult_p9_raw         = p.get("mult_p9", p.get("mult_P9", p.get("mult_p7", None)))
+    mult_p9              = float(_mult_p9_raw) if _mult_p9_raw is not None else 1.0
     pyramid_mult         = float(p.get("pyramid_mult_u2", 0.5))
     # 熊转牛：P6 试探做多（对齐 Pine enable_p6_bull_switch）
     enable_p6_bull_switch= _bool_param(p.get("enable_p6_bull_switch"), True)
@@ -210,14 +210,12 @@ def execute(df, parameters):
     if fixed_qty is not None:
         fixed_qty = float(fixed_qty)
     # start_date = 入场窗口起点（对齐 TV 的 Live Start Time，只过滤入场信号）。
-    # 对齐 Pine：enable_time_filter 默认 true、start_time 默认 2022-01-01。
+    # 不传 start_date = 从第一根K线开始回测（没有默认起算日）。
     start_date           = p.get("start_date", None)
     if not _bool_param(p.get("enable_time_filter"), True):
         start_date = None
-    elif start_date is None:
-        start_date = "2022-01-01 00:00:00"
     # data_start_date = 数据起点裁剪（对齐 TV 图表第一根 K 线，使 RMA/hlv 等无限记忆指标预热路径一致）
-    data_start_date      = p.get("data_start_date", "2022-01-01")
+    data_start_date      = p.get("data_start_date", None)
     # 与 TurtleClassicStrategy / TurtleAtrTrailStrategy 共享参数（Dual 不使用，仅接收）
     _atr_period_ignored  = p.get("atr_period", None)   # Dual 用 system1_period 作为 ATR 周期
     _max_units_ignored   = p.get("max_units", None)     # Dual 用 pyramid 代替海龟分批加仓
@@ -617,9 +615,9 @@ def execute(df, parameters):
                     # 加仓（追踪激活于本K线，加仓单下一根开盘成交；均价 pending 避免未来函数）
                     if pyramid_enable and pyramid_max_long > 0 and pyramid_long_cnt < pyramid_max_long and long_trail_just:
                         equity_now = cash + (cl - pos_avg) * pos
-                        if mult_p7 is not None:
-                            # P7 统一算法：绝对倍数一步算出，与底仓形态无关（对齐 Pine）
-                            add_q = _calc_qty(atr_v, mult_p7, equity_now)
+                        if mult_p9 is not None:
+                            # P9 统一算法：绝对倍数一步算出，与底仓形态无关（对齐 Pine）
+                            add_q = _calc_qty(atr_v, mult_p9, equity_now)
                         else:
                             base_q = _calc_qty(atr_v, entry_mult_val, equity_now)
                             add_q = round(base_q * pyramid_mult // 0.001 * 0.001, 6)
@@ -633,7 +631,7 @@ def execute(df, parameters):
                                 'entry_ts': next_ts,
                                 'entry_px': fill,
                                 'qty':      add_q,
-                                'signal':   f"Scale-in Long {pyramid_long_cnt}",
+                                'signal':   f"Scale-in Long-P9",
                             })
 
                     # 加仓后追踪止损常规上移（use_breakeven 分支的均价在下一根才更新，此处只处理非保本分支；
@@ -754,9 +752,9 @@ def execute(df, parameters):
                     # 加仓（空头，均价 pending 避免未来函数）
                     if pyramid_enable and pyramid_max_short > 0 and pyramid_short_cnt < pyramid_max_short and short_trail_just:
                         equity_now = cash + (pos_avg - cl) * abs(pos)
-                        if mult_p7 is not None:
+                        if mult_p9 is not None:
                             # 与多头加仓同一套算法（对齐 Pine）
-                            add_q = _calc_qty(atr_v, mult_p7, equity_now)
+                            add_q = _calc_qty(atr_v, mult_p9, equity_now)
                         else:
                             base_q = _calc_qty(atr_v, entry_mult_val, equity_now)
                             add_q = round(base_q * pyramid_mult // 0.001 * 0.001, 6)
@@ -770,7 +768,7 @@ def execute(df, parameters):
                                 'entry_ts': next_ts,
                                 'entry_px': fill,
                                 'qty':      add_q,
-                                'signal':   f"Scale-in Short {pyramid_short_cnt}",
+                                'signal':   f"Scale-in Short-P9",
                             })
 
                     if pyramid_short_cnt > 0 and short_trail and not short_trail_just and not use_breakeven:
