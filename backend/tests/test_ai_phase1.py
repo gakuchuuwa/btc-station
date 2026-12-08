@@ -11,6 +11,9 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 os.chdir(ROOT)
+# 账号库用临时文件，测试不碰 backend/auth_data 里的真实账号
+import tempfile  # noqa: E402
+os.environ.setdefault("AUTH_DB_PATH", os.path.join(tempfile.gettempdir(), "btcstation_test_auth.sqlite3"))
 os.environ["LEDGER_BACKEND"] = "memory"
 os.environ.setdefault("AI_FREE_CREDIT_MICRO_USD", "1000000")
 os.environ["SANDBOX_PREWARM"] = "0"

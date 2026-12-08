@@ -10,6 +10,9 @@ import unittest
 BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, BACKEND_DIR)
 os.chdir(BACKEND_DIR)
+# 账号库用临时文件，测试不碰 backend/auth_data 里的真实账号
+import tempfile  # noqa: E402
+os.environ.setdefault("AUTH_DB_PATH", os.path.join(tempfile.gettempdir(), "btcstation_test_auth.sqlite3"))
 
 from fastapi.testclient import TestClient  # noqa: E402
 
