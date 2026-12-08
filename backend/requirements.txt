@@ -13,3 +13,5 @@ httpx
 python-multipart
 openpyxl
 yfinance
+anthropic>=2.18,<3
+psutil
