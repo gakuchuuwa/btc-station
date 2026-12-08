@@ -53,7 +53,10 @@ revoke all on public.app_users, public.app_sessions, public.email_verifications,
 
 -- ── 业务表的外键从 auth.users 改指向 public.app_users ─────────────────────────
 -- 背景：strategies / backtests 等表原来 references auth.users(id)；新账号的 UUID 不在 auth.users 里，
--- 不改外键的话新用户保存策略会失败（无论账号后端用 sqlite 还是 supabase）。
+-- 不改外键的话新用户保存策略会失败。
+-- ⚠️ 本段把外键改指 public.app_users，只适用于 AUTH_BACKEND=supabase（账号也存在 Supabase）。
+--    如果账号后端用本机 sqlite、但策略仍存 Supabase，app_users 里没有这些用户，外键同样会失败——
+--    那种情况请不要执行本段，改为只删除外键（见文件末尾注释里的替代 SQL）。
 -- 1) 先把已有的 Supabase Auth 用户按原 UUID 导入 app_users（不导入密码：Supabase 用 bcrypt，
 --    这些用户需用 backend/auth_admin.py set-password 重新设置密码），保证老数据归属不变；
 -- 2) 再把外键改指 app_users（NOT VALID：不回扫历史行）。
@@ -86,3 +89,21 @@ begin
     end if;
   end loop;
 end $$;
+
+-- ── 替代方案（仅 AUTH_BACKEND=sqlite 且策略存 Supabase 时使用；与上面的 do 块二选一）──
+-- do $$
+-- declare r record;
+-- begin
+--   for r in
+--     select con.conname, cls.relname
+--     from pg_constraint con
+--     join pg_class cls on cls.oid = con.conrelid
+--     join pg_namespace ns on ns.oid = cls.relnamespace
+--     where con.contype = 'f' and ns.nspname = 'public'
+--       and con.confrelid in ('auth.users'::regclass, 'public.app_users'::regclass)
+--       and cls.relname in ('profiles', 'user_preferences', 'strategies', 'backtests',
+--                           'parameter_optimizations', 'wallets', 'subscriptions')
+--   loop
+--     execute format('alter table public.%I drop constraint %I', r.relname, r.conname);
+--   end loop;
+-- end $$;
