@@ -1,79 +1,58 @@
 "use client";
 
 /**
- * ChatSidebar — BYOK AI coding assistant.
- * - API key stored in localStorage only, never sent to our backend DB.
- * - Streams responses from /py-api/api/ai/chat via SSE fetch.
- * - Supports injecting editor code as context via the `codeContext` prop.
+ * ChatSidebar — AI 策略助手（服务器端 Claude，按量计费，不再需要用户自己的 API Key）。
+ * - POST /py-api/api/ai/strategy-chat（SSE），需要登录。
+ * - AI 只调整 Pattern 4H 模板参数；后端校验 → 渲染代码 → 沙箱自动回测，失败自动修正最多 2 次。
+ * - 传入 onFillCode / onFillAndRun 时显示"填入编辑器""填入并回测"按钮。
  */
 
 import { useState, useEffect, useRef, useCallback } from "react";
 import dynamic from "next/dynamic";
+import { authHeaders, describeHttpError } from "@/lib/auth-headers";
 
 // react-markdown is a large ESM package — load client-side only
 const ReactMarkdown = dynamic(() => import("react-markdown"), { ssr: false });
 
-const LS_KEY = "btcstation_openai_key";
 const BASE = "/py-api/api";
 
+export type AiTimeframe = "15m" | "1h" | "4h" | "1d";
+
 // ── Types ─────────────────────────────────────────────────────────────────────
+
+interface StrategyResult {
+  code: string;
+  timeframe: AiTimeframe;
+  metrics?: Record<string, number | null>;
+}
 
 interface Message {
   role: "user" | "assistant";
   content: string;
   streaming?: boolean;
+  strategy?: StrategyResult;
 }
 
 interface Props {
-  /** Current code in Monaco editor, injected as context on demand */
+  /** 兼容旧调用：编辑器当前代码（AI 只调模板参数，不读取自由代码） */
   codeContext?: string;
+  /** 当前图表周期，作为 AI 的默认周期 */
+  timeframe?: AiTimeframe;
+  onFillCode?: (code: string, timeframe: AiTimeframe) => void;
+  onFillAndRun?: (code: string, timeframe: AiTimeframe) => void;
 }
 
-// ── Auth header helper ────────────────────────────────────────────────────────
+const METRIC_LABELS: [string, string, string][] = [
+  ["total_return_pct", "总收益", "%"],
+  ["max_drawdown_pct", "最大回撤", "%"],
+  ["win_rate_pct", "胜率", "%"],
+  ["total_trades", "交易数", ""],
+  ["profit_factor", "盈亏比", ""],
+];
 
-async function authHeader(): Promise<string> {
-  const { createClient } = await import("@/lib/supabase/client");
-  const sb = createClient();
-  const { data } = await sb.auth.getSession();
-  return `Bearer ${data.session?.access_token ?? ""}`;
-}
-
-// ── Key Setup Screen ──────────────────────────────────────────────────────────
-
-function KeySetup({ onSave }: { onSave: (key: string) => void }) {
-  const [input, setInput] = useState("");
-  return (
-    <div style={{ padding: "20px 16px", display: "flex", flexDirection: "column", gap: 12 }}>
-      <div style={{ fontSize: 13, fontWeight: 600, color: "var(--text)" }}>设置 OpenAI API Key</div>
-      <p style={{ fontSize: 11, color: "var(--text-mute)", lineHeight: 1.6, margin: 0 }}>
-        Key 仅存储在您浏览器的 localStorage 中，不会上传到我们的服务器。
-        支持 OpenAI 兼容接口（如 DeepSeek、Claude via proxy）。
-      </p>
-      <input
-        type="password"
-        placeholder="sk-..."
-        value={input}
-        onChange={e => setInput(e.target.value)}
-        onKeyDown={e => { if (e.key === "Enter" && input.trim()) onSave(input.trim()); }}
-        style={{
-          padding: "8px 10px", borderRadius: 6, fontSize: 12,
-          border: "1px solid var(--border)", background: "var(--bg)",
-          color: "var(--text)", outline: "none",
-        }}
-      />
-      <button
-        disabled={!input.trim()}
-        onClick={() => onSave(input.trim())}
-        style={{
-          padding: "7px 0", borderRadius: 6, fontSize: 12, fontWeight: 600,
-          background: "var(--primary)", color: "#fff", border: "none",
-          cursor: input.trim() ? "pointer" : "not-allowed", opacity: input.trim() ? 1 : 0.5,
-        }}
-      >
-        保存并开始
-      </button>
-    </div>
-  );
+function fmt(v: number | null | undefined, unit: string) {
+  if (v === null || v === undefined || Number.isNaN(v)) return "—";
+  return unit === "%" ? `${v.toFixed(2)}%` : (Number.isInteger(v) ? String(v) : v.toFixed(2));
 }
 
 // ── Message bubble ────────────────────────────────────────────────────────────
@@ -112,134 +91,111 @@ function Bubble({ msg }: { msg: Message }) {
 
 // ── Main Component ────────────────────────────────────────────────────────────
 
-export default function ChatSidebar({ codeContext }: Props) {
-  const [apiKey, setApiKey]     = useState<string | null>(null);
+export default function ChatSidebar({ timeframe = "4h", onFillCode, onFillAndRun }: Props) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput]       = useState("");
   const [streaming, setStreaming] = useState(false);
+  const [status, setStatus]     = useState("");
   const [error, setError]       = useState("");
   const scrollRef = useRef<HTMLDivElement>(null);
   const abortRef  = useRef<AbortController | null>(null);
 
-  // Load key from localStorage on mount
   useEffect(() => {
-    const stored = localStorage.getItem(LS_KEY);
-    if (stored) setApiKey(stored);
-  }, []);
+    if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+  }, [messages, status]);
 
-  // Auto-scroll on new content
-  useEffect(() => {
-    if (scrollRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-    }
-  }, [messages]);
-
-  function saveKey(key: string) {
-    localStorage.setItem(LS_KEY, key);
-    setApiKey(key);
-  }
-
-  function clearKey() {
-    localStorage.removeItem(LS_KEY);
-    setApiKey(null);
-    setMessages([]);
-  }
+  const patchLast = (fn: (m: Message) => Message) =>
+    setMessages(prev => {
+      const updated = [...prev];
+      const last = updated[updated.length - 1];
+      if (last?.role === "assistant") updated[updated.length - 1] = fn(last);
+      return updated;
+    });
 
   const sendMessage = useCallback(async (text: string) => {
-    if (!text.trim() || !apiKey || streaming) return;
+    if (!text.trim() || streaming) return;
     setError("");
-
-    // Build messages with optional code context injected into first user message
-    const userContent = codeContext
-      ? `【当前策略代码】\n\`\`\`python\n${codeContext.slice(0, 3000)}\n\`\`\`\n\n${text}`
-      : text;
-
-    const newMessages: Message[] = [
-      ...messages,
-      { role: "user", content: text },
-    ];
-    setMessages(newMessages);
+    setStatus("");
+    const history = messages.filter(m => m.content).map(m => ({ role: m.role, content: m.content }));
+    const apiMessages = [...history, { role: "user" as const, content: text }];
+    setMessages(prev => [...prev, { role: "user", content: text }, { role: "assistant", content: "", streaming: true }]);
     setInput("");
     setStreaming(true);
 
-    // Placeholder for streaming assistant message
-    setMessages(prev => [...prev, { role: "assistant", content: "", streaming: true }]);
-
-    const apiMessages = newMessages.map((m, i) =>
-      i === newMessages.length - 1 && codeContext
-        ? { role: m.role, content: userContent }
-        : { role: m.role, content: m.content }
-    );
-
     try {
-      const auth = await authHeader();
       abortRef.current = new AbortController();
-      const res = await fetch(`${BASE}/ai/chat`, {
+      const res = await fetch(`${BASE}/ai/strategy-chat`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: auth },
-        body: JSON.stringify({ api_key: apiKey, messages: apiMessages }),
+        headers: await authHeaders(),
+        body: JSON.stringify({ messages: apiMessages.slice(-20), timeframe, auto_backtest: true }),
         signal: abortRef.current.signal,
       });
-
       if (!res.ok || !res.body) {
-        throw new Error(`请求失败 (${res.status})`);
+        let body: unknown = null;
+        try { body = await res.json(); } catch { /* ignore */ }
+        throw new Error(describeHttpError(res.status, body));
       }
 
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
-
-      while (true) {
+      let finished = false;
+      while (!finished) {
         const { done, value } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split("\n");
         buffer = lines.pop() ?? "";
-
         for (const line of lines) {
           if (!line.startsWith("data: ")) continue;
           const data = line.slice(6).trim();
-          if (data === "[DONE]") break;
-          try {
-            const parsed = JSON.parse(data);
-            if (parsed.error) {
-              setError(parsed.error);
+          if (data === "[DONE]") { finished = true; break; }
+          let ev: Record<string, unknown>;
+          try { ev = JSON.parse(data); } catch { continue; }
+          switch (ev.type) {
+            case "status":
+            case "repair":
+              setStatus(String(ev.type === "repair" ? `自动修正中：${ev.reason ?? ""}` : ev.text ?? ""));
               break;
-            }
-            if (parsed.delta) {
-              setMessages(prev => {
-                const updated = [...prev];
-                const last = updated[updated.length - 1];
-                if (last?.role === "assistant") {
-                  updated[updated.length - 1] = { ...last, content: last.content + parsed.delta };
-                }
-                return updated;
-              });
-            }
-          } catch { /* malformed chunk */ }
+            case "strategy":
+              patchLast(m => ({
+                ...m,
+                content: String(ev.reply ?? ""),
+                strategy: ev.action === "fill_template"
+                  ? { code: String(ev.code ?? ""), timeframe: (ev.timeframe as AiTimeframe) ?? timeframe }
+                  : undefined,
+              }));
+              break;
+            case "backtest":
+              patchLast(m => m.strategy ? { ...m, strategy: { ...m.strategy, metrics: ev.metrics as Record<string, number | null> } } : m);
+              setStatus("");
+              break;
+            case "fallback":
+              patchLast(m => ({ ...m, content: (m.content ? m.content + "\n\n" : "") + String(ev.message ?? "") }));
+              break;
+            case "error":
+              setError(String(ev.message ?? "AI 服务出错"));
+              break;
+            default:
+              break;
+          }
         }
       }
     } catch (e: unknown) {
-      if ((e as Error).name !== "AbortError") {
-        setError((e as Error).message ?? "连接失败");
-        // Remove empty assistant placeholder on error
-        setMessages(prev => {
-          const last = prev[prev.length - 1];
-          return last?.role === "assistant" && !last.content ? prev.slice(0, -1) : prev;
-        });
-      }
+      if ((e as Error).name !== "AbortError") setError((e as Error).message ?? "连接失败");
     } finally {
-      // Mark streaming done
       setMessages(prev => {
         const updated = [...prev];
         const last = updated[updated.length - 1];
+        if (last?.role === "assistant" && !last.content && !last.strategy) return updated.slice(0, -1);
         if (last?.streaming) updated[updated.length - 1] = { ...last, streaming: false };
         return updated;
       });
+      setStatus("");
       setStreaming(false);
       abortRef.current = null;
     }
-  }, [apiKey, messages, codeContext, streaming]);
+  }, [messages, streaming, timeframe]);
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
     if (e.key === "Enter" && !e.shiftKey) {
@@ -248,86 +204,76 @@ export default function ChatSidebar({ codeContext }: Props) {
     }
   }
 
-  function stopStream() {
-    abortRef.current?.abort();
-  }
-
-  // ── Render ──────────────────────────────────────────────────────────────────
-
-  if (!apiKey) {
-    return (
-      <div style={{ height: "100%", display: "flex", flexDirection: "column", background: "var(--bg-elev)" }}>
-        <SidebarHeader title="AI 助手" onClearKey={undefined} />
-        <KeySetup onSave={saveKey} />
-      </div>
-    );
-  }
+  const btn = (primary: boolean): React.CSSProperties => ({
+    flex: 1, padding: "4px 0", borderRadius: 5, fontSize: 11, fontWeight: 600, cursor: "pointer",
+    background: primary ? "var(--primary)" : "transparent", color: primary ? "#fff" : "var(--text)",
+    border: primary ? "none" : "1px solid var(--border)",
+  });
 
   return (
     <div style={{ height: "100%", display: "flex", flexDirection: "column", background: "var(--bg-elev)" }}>
-      <SidebarHeader
-        title="AI 助手"
-        onClearKey={clearKey}
-        onClear={() => setMessages([])}
-      />
+      <SidebarHeader title="AI 策略助手" onClear={streaming ? undefined : () => setMessages([])} />
 
-      {/* Message list */}
-      <div
-        ref={scrollRef}
-        style={{
-          flex: 1,
-          overflowY: "auto",
-          padding: "12px 10px",
-          display: "flex",
-          flexDirection: "column",
-          gap: 8,
-        }}
-      >
+      <div ref={scrollRef} style={{ flex: 1, overflowY: "auto", padding: "12px 10px", display: "flex", flexDirection: "column", gap: 8 }}>
         {messages.length === 0 && (
           <div style={{ color: "var(--text-mute)", fontSize: 11, textAlign: "center", marginTop: 24, lineHeight: 1.8 }}>
-            你好！我是你的策略开发助手。<br />
-            可以问我：<br />
-            · 帮我写一个 RSI 超买超卖策略<br />
-            · 这段代码为什么没有交易信号？<br />
-            · 解释 populate_entry_trend 的写法<br />
+            用一句话描述你想要的调整，AI 会改 Pattern 4H 模板参数并自动回测。<br />
+            例如：<br />
+            · 只做多，风险降到 2%<br />
+            · 关闭加仓，追踪止损放宽一些<br />
+            · 换成 1h 周期试试<br />
             <br />
-            发送消息时会自动带上当前代码作为上下文。
+            需要登录；按实际用量从余额扣费。
           </div>
         )}
         {messages.map((msg, i) => (
-          <Bubble key={i} msg={msg} />
+          <div key={i} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <Bubble msg={msg} />
+            {msg.strategy && (
+              <div style={{ border: "1px solid var(--border)", borderRadius: 8, padding: "8px 10px", background: "var(--bg)", fontSize: 11, display: "flex", flexDirection: "column", gap: 6 }}>
+                <div style={{ color: "var(--text-mute)" }}>模板策略 · {msg.strategy.timeframe}</div>
+                {msg.strategy.metrics && (
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "2px 8px" }}>
+                    {METRIC_LABELS.map(([k, label, unit]) => (
+                      <div key={k} style={{ display: "flex", justifyContent: "space-between" }}>
+                        <span style={{ color: "var(--text-mute)" }}>{label}</span>
+                        <span style={{ color: "var(--text)", fontFamily: "monospace" }}>{fmt(msg.strategy!.metrics![k], unit)}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {(onFillCode || onFillAndRun) && (
+                  <div style={{ display: "flex", gap: 6 }}>
+                    {onFillCode && <button style={btn(false)} onClick={() => onFillCode(msg.strategy!.code, msg.strategy!.timeframe)}>填入编辑器</button>}
+                    {onFillAndRun && <button style={btn(true)} onClick={() => onFillAndRun(msg.strategy!.code, msg.strategy!.timeframe)}>填入并回测</button>}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         ))}
+        {status && <div style={{ color: "var(--text-mute)", fontSize: 11 }}>{status}</div>}
       </div>
 
-      {/* Error */}
       {error && (
         <div style={{ margin: "0 10px 6px", padding: "6px 10px", borderRadius: 6, background: "rgba(255,77,79,0.1)", border: "1px solid rgba(255,77,79,0.3)", color: "#ff4d4f", fontSize: 11 }}>
           {error}
         </div>
       )}
 
-      {/* Input area */}
       <div style={{ padding: "8px 10px 10px", borderTop: "1px solid var(--border)", display: "flex", flexDirection: "column", gap: 6 }}>
         <textarea
           value={input}
           onChange={e => setInput(e.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder="问 AI 助手… (Enter 发送, Shift+Enter 换行)"
+          placeholder="描述你想要的策略调整… (Enter 发送, Shift+Enter 换行)"
           disabled={streaming}
+          maxLength={4000}
           rows={3}
           style={{
-            resize: "none",
-            padding: "7px 10px",
-            borderRadius: 6,
-            border: "1px solid var(--border)",
-            background: "var(--bg)",
-            color: "var(--text)",
-            fontSize: 12,
-            lineHeight: 1.5,
-            outline: "none",
-            fontFamily: "inherit",
-            width: "100%",
-            boxSizing: "border-box",
+            resize: "none", padding: "7px 10px", borderRadius: 6, border: "1px solid var(--border)",
+            background: "var(--bg)", color: "var(--text)", fontSize: 12, lineHeight: 1.5, outline: "none",
+            fontFamily: "inherit", width: "100%", boxSizing: "border-box",
           }}
         />
         <div style={{ display: "flex", gap: 6 }}>
@@ -345,12 +291,8 @@ export default function ChatSidebar({ codeContext }: Props) {
           </button>
           {streaming && (
             <button
-              onClick={stopStream}
-              style={{
-                padding: "6px 10px", borderRadius: 6, fontSize: 12,
-                background: "rgba(255,77,79,0.15)", border: "1px solid rgba(255,77,79,0.4)",
-                color: "#ff4d4f", cursor: "pointer",
-              }}
+              onClick={() => abortRef.current?.abort()}
+              style={{ padding: "6px 10px", borderRadius: 6, fontSize: 12, background: "rgba(255,77,79,0.15)", border: "1px solid rgba(255,77,79,0.4)", color: "#ff4d4f", cursor: "pointer" }}
             >
               停止
             </button>
@@ -363,24 +305,9 @@ export default function ChatSidebar({ codeContext }: Props) {
 
 // ── Header ────────────────────────────────────────────────────────────────────
 
-function SidebarHeader({
-  title,
-  onClearKey,
-  onClear,
-}: {
-  title: string;
-  onClearKey?: () => void;
-  onClear?: () => void;
-}) {
+function SidebarHeader({ title, onClear }: { title: string; onClear?: () => void }) {
   return (
-    <div style={{
-      padding: "10px 12px",
-      borderBottom: "1px solid var(--border)",
-      display: "flex",
-      alignItems: "center",
-      gap: 8,
-      flexShrink: 0,
-    }}>
+    <div style={{ padding: "10px 12px", borderBottom: "1px solid var(--border)", display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
       <span style={{ fontSize: 13, fontWeight: 600, color: "var(--text)", flex: 1 }}>🤖 {title}</span>
       {onClear && (
         <button
@@ -389,15 +316,6 @@ function SidebarHeader({
           style={{ background: "none", border: "none", color: "var(--text-mute)", cursor: "pointer", fontSize: 11, padding: "2px 4px" }}
         >
           清空
-        </button>
-      )}
-      {onClearKey && (
-        <button
-          onClick={onClearKey}
-          title="更换 API Key"
-          style={{ background: "none", border: "none", color: "var(--text-mute)", cursor: "pointer", fontSize: 11, padding: "2px 4px" }}
-        >
-          换 Key
         </button>
       )}
     </div>

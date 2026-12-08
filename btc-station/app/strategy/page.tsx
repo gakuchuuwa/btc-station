@@ -8,6 +8,8 @@ import { saveStrategy, listMyStrategies, deleteStrategy, getMyStrategy, runWalkF
 import { loadChartCandles } from '@/lib/chart-klines'
 import { DEFAULT_INITIAL_CAPITAL } from '@/lib/backtest/constants'
 import { buildBacktestParameters } from '@/lib/backtest/params'
+import { authHeaders, describeHttpError } from '@/lib/auth-headers'
+import ChatSidebar, { type AiTimeframe } from '@/components/ChatSidebar'
 
 const MonacoEditor = dynamic(() => import('@monaco-editor/react'), { ssr: false, loading: () => <div style={{ height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-mute)' }}>编辑器加载中…</div> })
 
@@ -187,7 +189,7 @@ export default function StrategyPage() {
       const rawUI = sessionStorage.getItem(SS_UI_STATE_KEY)
       if (rawUI) {
         const u = JSON.parse(rawUI)
-        if (u.tf) setTf(u.tf)
+        if (u.tf && ['15m','1h','4h','1d'].includes(u.tf)) setTf(u.tf)
         if (u.s1Height) setS1Height(u.s1Height)
         if (u.s2Height) setS2Height(u.s2Height)
         if (u.s3Height) setS3Height(u.s3Height)
@@ -432,27 +434,32 @@ export default function StrategyPage() {
   }, [snapToCandle, initialCapital])
 
   // Run backtest
-  const handleRun = useCallback(async () => {
-    if (!code.trim() || running) return
+  // override：AI 侧栏"填入并回测"时直接传入新代码/周期（按钮 onClick 传进来的事件对象会被忽略）
+  const handleRun = useCallback(async (override?: unknown) => {
+    const ov = (override && typeof override === 'object' && 'code' in override)
+      ? override as { code: string; tf: string } : null
+    const runCode = ov ? ov.code : code
+    const runTf = ov ? ov.tf : tf
+    if (!runCode.trim() || running) return
     setRunning(true); setLogs([]); setSummary(null); setTrades([]); setEquity([]); setBalance([]); setMarkers([]); setStrategyLines([]); setXlsxToken(null)
     const rangeLabel = btStartDate || btEndDate ? `${btStartDate || '最早'} → ${btEndDate || '至今'}` : '全量历史数据'
-    setLogs([`▶ ${strategyName} · ${tf} · ${rangeLabel}`])
+    setLogs([`▶ ${strategyName} · ${runTf} · ${rangeLabel}`])
     try {
       const btParams = buildBacktestParameters(
         { capital: initialCapital, startDate: btStartDate, endDate: btEndDate },
       )
       const btRes = await fetch('/py-api/api/backtest/dynamic', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code, symbol: 'BTC/USDT', timeframe: tf, parameters: btParams }),
+        method: 'POST', headers: await authHeaders(),
+        body: JSON.stringify({ code: runCode, symbol: 'BTC/USDT', timeframe: runTf, parameters: btParams }),
       })
-      if (!btRes.ok) { const err = await btRes.json().catch(() => ({ detail: btRes.statusText })); throw new Error(`回测失败 (${btRes.status}): ${err.detail ?? '未知错误'}`) }
+      if (!btRes.ok) { const err = await btRes.json().catch(() => ({ detail: btRes.statusText })); throw new Error(`回测失败 (${btRes.status}): ${describeHttpError(btRes.status, err)}`) }
       const result = await btRes.json()
 
       // K 线已在挂载/tf 变化时加载，这里只在缺失时补拉
-      let fullCandles = candles
+      let fullCandles = runTf === tf ? candles : []
       if (fullCandles.length === 0) {
         try {
-          const loaded = await loadChartCandles(tf)
+          const loaded = await loadChartCandles(runTf)
           fullCandles = normalizeCandles(loaded as Candle[])
           setCandles(fullCandles)
         } catch { /* 回测结果仍可展示，只是图表无 K 线底图 */ }
@@ -466,6 +473,18 @@ export default function StrategyPage() {
       setLogs(p => [...p, `✗ ${(e as Error).message}`])
     } finally { setRunning(false) }
   }, [code, tf, strategyName, candles, running, processResult, btStartDate, btEndDate, initialCapital, normalizeCandles])
+
+  // AI 侧栏：填入编辑器 / 填入并回测
+  const handleAiFill = useCallback((aiCode: string, aiTf: AiTimeframe) => {
+    setCode(aiCode)
+    localStorage.setItem(LS_CODE_KEY, aiCode)
+    setActiveTemplateId(null)
+    if (aiTf !== tf) setTf(aiTf)
+  }, [tf])
+  const handleAiFillAndRun = useCallback((aiCode: string, aiTf: AiTimeframe) => {
+    handleAiFill(aiCode, aiTf)
+    handleRun({ code: aiCode, tf: aiTf })
+  }, [handleAiFill, handleRun])
 
   // Walk-forward 前向验证：按年分段验证参数样本外是否稳健
   const handleWalkForward = useCallback(async () => {
@@ -584,7 +603,7 @@ export default function StrategyPage() {
           { capital: initialCapital, startDate: btStartDate, endDate: btEndDate },
           parsedParams,
         )
-        const btRes = await fetch('/py-api/api/backtest/dynamic', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, symbol: 'BTC/USDT', timeframe: tf, parameters: applyParams }) })
+        const btRes = await fetch('/py-api/api/backtest/dynamic', { method: 'POST', headers: await authHeaders(), body: JSON.stringify({ code, symbol: 'BTC/USDT', timeframe: tf, parameters: applyParams }) })
         if (!btRes.ok) { const err = await btRes.json().catch(() => ({ detail: btRes.statusText })); throw new Error(err.detail) }
         const result = await btRes.json()
         let fullCandles = candles
@@ -653,7 +672,7 @@ export default function StrategyPage() {
           )}
           {/* 时间框架 */}
           <div style={{ display:'flex', gap:1 }}>
-            {(['1h','4h','1d'] as const).map(t => (
+            {(['15m','1h','4h','1d'] as const).map(t => (
               <button key={t} onClick={() => setTf(t)} style={S.tfBtn(tf===t)}>{TF_LABELS[t]}</button>
             ))}
           </div>
@@ -750,6 +769,15 @@ export default function StrategyPage() {
             <MonacoEditor height="100%" language="python" theme="vs-dark" value={code} onChange={handleCodeChange}
               options={{ minimap:{enabled:false}, fontSize:12, lineNumbers:'on', scrollBeyondLastLine:false, wordWrap:'on', padding:{top:8}, renderLineHighlight:'line', overviewRulerBorder:false }} />
           </div>
+        </div>
+
+        {/* AI 策略助手 340px（服务器端 Claude，只调模板参数） */}
+        <div style={{ width:340, flexShrink:0, borderLeft:'1px solid #363a45', minHeight:0 }}>
+          <ChatSidebar
+            timeframe={(['15m','1h','4h','1d'].includes(tf) ? tf : '4h') as AiTimeframe}
+            onFillCode={handleAiFill}
+            onFillAndRun={handleAiFillAndRun}
+          />
         </div>
 
         {/* 右侧：参数面板 240px */}
