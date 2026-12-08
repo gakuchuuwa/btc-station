@@ -736,8 +736,6 @@ export default function EditorPage() {
             <div className="p-4 border-t border-[var(--border)]">
               <button
                 onClick={async () => {
-                  const key = localStorage.getItem("btcstation_openai_key");
-                  if (!key) { setShowAI(true); return; }
                   setAiReporting(true);
                   setAiReport("");
                   try {
@@ -748,9 +746,9 @@ export default function EditorPage() {
                     const res = await fetch("/py-api/api/ai/report", {
                       method: "POST",
                       headers: { "Content-Type": "application/json", Authorization: auth },
-                      body: JSON.stringify({ api_key: key, metrics: btResult }),
+                      body: JSON.stringify({ metrics: btResult }),
                     });
-                    if (!res.ok || !res.body) throw new Error("请求失败");
+                    if (!res.ok || !res.body) throw new Error(res.status === 401 ? "请先登录" : res.status === 429 ? "今日 AI 次数已达上限" : "请求失败");
                     const reader = res.body.getReader();
                     const dec = new TextDecoder();
                     let buf = "";
@@ -766,6 +764,7 @@ export default function EditorPage() {
                         try {
                           const p = JSON.parse(d);
                           if (p.delta) setAiReport(prev => prev + p.delta);
+                          if (p.error) setAiReport(prev => prev + `\n\n生成失败: ${p.error}`);
                         } catch { /* skip */ }
                       }
                     }
