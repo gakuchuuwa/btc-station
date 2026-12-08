@@ -119,7 +119,7 @@ diff = pf.value().iloc[-1] - (init_cash + realized)
   → 前端直接渲染
 ```
 
-不经过数据库，不需要保存策略，无状态。**需要登录**（前端带 Supabase Token：`Authorization: Bearer ...`），每人每日有次数上限（`BACKTEST_DAILY_LIMIT`）。
+不经过数据库，不需要保存策略，无状态。**需要登录**（自有账号体系的 HttpOnly 会话 Cookie `ql_session`，前端同源 `fetch('/py-api/api/xxx')` 自动携带；API 客户端可用 `Authorization: Bearer <会话令牌>`），每人每日有次数上限（`BACKTEST_DAILY_LIMIT`）。
 只允许 15m / 1h / 4h / 1d 四档周期。`.env` 里 `DEV_MODE=true` 只有同时设置 `DEV_MODE_LOCAL_ONLY=1` 且请求来自本机、不经 Cloudflare 隧道时才跳过鉴权。
 
 ### AI 策略生成（第一期）
@@ -317,3 +317,12 @@ npx vercel deploy --prod
 ```
 
 清晰的成功标准让你能独立循环推进。模糊标准（"让它能跑"）会导致反复澄清。
+
+### 账号体系（自有，不再使用 Supabase Auth）
+
+- 后端 `auth_api.py`：`/api/auth/signup`、`/verify`、`/resend-verification`、`/login`、`/logout`、`/logout-all`、`/me`、`/change-password`。
+- 密码用标准库 `hashlib.scrypt`（每用户随机盐）；会话令牌、验证令牌只存 SHA-256；登录必须先验证邮箱。
+- 所有需要登录的接口统一 `Depends(api_v31.current_user)`，返回服务器生成的用户 UUID。
+- 账号库默认 `backend/auth_data/auth.sqlite3`（`AUTH_BACKEND=supabase` 时用 `migrations/20261209_auth.sql` 的表）。
+- 每个用户在 `USER_PROJECTS_ROOT/<user_id>/` 有独立项目目录（strategies / backtests / data / agent / logs + project.json），验证或登录时自动创建；`backend/user_projects/`、`backend/auth_data/` 不进 git。
+- 管理命令：`backend/auth_admin.py`（create / set-password / verify / revoke-all / show）。
