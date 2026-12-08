@@ -40,7 +40,16 @@ class DataFeeder:
         if not cached_df.empty and len(cached_df) > 1000:
             print(f"Cache found with {len(cached_df)} rows. Quick updating latest candles...")
             try:
-                recent_ohlcv = self.exchange.fetch_ohlcv(symbol, timeframe, limit=300)
+                # 缓存末尾距今超过 290 根（后端停机较久）时从缓存末尾往后翻页补齐，避免中间留缺口
+                cached_df['timestamp'] = pd.to_datetime(cached_df['timestamp']).dt.tz_localize(None)
+                tf_ms = self.exchange.parse_timeframe(timeframe) * 1000
+                last_ms = int(pd.Timestamp(cached_df['timestamp'].iloc[-1]).value // 10**6)
+                gap_bars = (self.exchange.milliseconds() - last_ms) // tf_ms
+                if gap_bars > 290:
+                    print(f"Cache gap {gap_bars} bars for {timeframe}, paging forward...")
+                    recent_ohlcv = self._fetch_forward(symbol, timeframe, last_ms + tf_ms)
+                else:
+                    recent_ohlcv = self.exchange.fetch_ohlcv(symbol, timeframe, limit=300)
                 recent_df = pd.DataFrame(recent_ohlcv, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
                 recent_df['timestamp'] = pd.to_datetime(recent_df['timestamp'], unit='ms', utc=True).dt.tz_localize(None)
 
@@ -121,6 +130,34 @@ class DataFeeder:
         print(f"Saved {len(df)} rows to {filepath}")
         return df
 
+    def _fetch_forward(self, symbol: str, timeframe: str, since_ms: int, max_batches: int = 3000) -> list:
+        """从 since_ms 往后逐批（每批 300 根）拉到当前，遇 OKX 限流 50011 指数退避。"""
+        import time
+        tf_ms = self.exchange.parse_timeframe(timeframe) * 1000
+        rows, since = [], since_ms
+        for _ in range(max_batches):
+            batch = None
+            for attempt in range(4):
+                try:
+                    batch = self.exchange.fetch_ohlcv(symbol, timeframe, since=since, limit=300)
+                    break
+                except Exception as e:
+                    if '50011' in str(e) or 'Too Many Requests' in str(e):
+                        time.sleep(2 ** attempt)
+                        continue
+                    raise
+            if not batch:
+                break
+            batch = [r for r in batch if r[0] >= since]
+            if not batch:
+                break
+            rows += batch
+            since = batch[-1][0] + tf_ms
+            if since > self.exchange.milliseconds():
+                break
+            time.sleep(0.5)
+        return rows
+
     def get_funding_history(self) -> pd.DataFrame:
         """BTC 永续历史资金费率（每 8 小时一条，列 timestamp / funding_rate，费率为小数）。
         OKX 公共接口只给最近约 3 个月，所以用 Binance BTCUSDT 永续的完整历史作代理（两家费率走势接近）。
@@ -196,7 +233,7 @@ class DataFeeder:
             return df.copy()
         return pd.DataFrame()
 
-    def preload_cache(self, symbol: str = 'BTC/USDT', timeframes: List[str] = ['1h', '4h', '1d'], limit: int = 16500):
+    def preload_cache(self, symbol: str = 'BTC/USDT', timeframes: List[str] = ['1h', '4h', '1d', '15m'], limit: int = 16500):
         """
         [SaaS Upgrade] Global background method to fetch and update huge datasets into the cache.
         Should be run async on server startup.
@@ -207,7 +244,7 @@ class DataFeeder:
         tf_limits = {
             '1m':  500000,
             '5m':  100000,
-            '15m':  35000,
+            '15m': 250000,   # 2019-12 起约 24.5 万根
             '1h':   70000,
             '4h':   18000,
             '1d':    3000,
