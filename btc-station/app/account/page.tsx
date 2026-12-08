@@ -1,29 +1,21 @@
 'use client'
 
 import { useEffect, useState } from 'react'
-import { createClient } from '@/lib/supabase/client'
-import type { User } from '@supabase/supabase-js'
+import { useRouter } from 'next/navigation'
+import { getMe, changePassword, logoutAll, notifyAuthChanged, PASSWORD_MIN, type AuthUser } from '@/lib/auth-client'
 
 type Tab = 'profile' | 'preferences' | 'security'
 
-const TF_OPTIONS = ['1m', '5m', '15m', '1h', '4h', '1d', '1w']
+const TF_OPTIONS = ['15m', '1h', '4h', '1d']
 const TF_LABELS: Record<string, string> = {
-  '1m': '1 分钟', '5m': '5 分钟', '15m': '15 分钟',
-  '1h': '1 小时', '4h': '4 小时', '1d': '日线', '1w': '周线',
+  '15m': '15 分钟', '1h': '1 小时', '4h': '4 小时', '1d': '日线',
 }
 
 export default function AccountPage() {
   const [tab, setTab] = useState<Tab>('profile')
-  const [user, setUser] = useState<User | null>(null)
-  const supabase = createClient()
+  const [user, setUser] = useState<AuthUser | null>(null)
 
-  useEffect(() => {
-    const fetchUser = async () => {
-      const { data } = await supabase.auth.getUser()
-      setUser(data.user)
-    }
-    fetchUser()
-  }, [])
+  useEffect(() => { getMe().then(setUser) }, [])
 
   return (
     <div style={{ maxWidth: 640, margin: '0 auto', paddingTop: 8 }}>
@@ -53,46 +45,23 @@ export default function AccountPage() {
   )
 }
 
-function ProfileTab({ user }: { user: User | null }) {
-  const [displayName, setDisplayName] = useState(user?.user_metadata?.full_name ?? '')
-  const [saving, setSaving] = useState(false)
-  const [saved, setSaved] = useState(false)
-  const supabase = createClient()
-
-  async function handleSave(e: React.FormEvent) {
-    e.preventDefault()
-    setSaving(true)
-    await supabase.auth.updateUser({ data: { full_name: displayName } })
-    await supabase.from('profiles').update({ display_name: displayName, updated_at: new Date().toISOString() }).eq('id', user!.id)
-    setSaving(false); setSaved(true)
-    setTimeout(() => setSaved(false), 2000)
-  }
-
+function ProfileTab({ user }: { user: AuthUser | null }) {
   return (
-    <div className="card card-body" style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
-      <form onSubmit={handleSave} style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-        <div>
-          <label style={labelStyle}>显示名称</label>
-          <input value={displayName} onChange={e => setDisplayName(e.target.value)} style={inputStyle} placeholder="你的名字" />
-        </div>
-        <div>
-          <label style={labelStyle}>邮箱</label>
-          <input value={user?.email ?? ''} readOnly style={{ ...inputStyle, opacity: 0.6, cursor: 'not-allowed' }} />
-          <p style={{ fontSize: 11, color: 'var(--text-dim)', marginTop: 4 }}>邮箱不可修改</p>
-        </div>
-        <div>
-          <label style={labelStyle}>注册时间</label>
-          <input value={user?.created_at ? new Date(user.created_at).toLocaleDateString('zh-CN') : ''} readOnly
-            style={{ ...inputStyle, opacity: 0.6, cursor: 'not-allowed' }} />
-        </div>
-        <div>
-          <label style={labelStyle}>订阅计划</label>
-          <span className="chip chip-neutral">免费版</span>
-        </div>
-        <button type="submit" disabled={saving} className="btn btn-primary" style={{ alignSelf: 'flex-start', height: 34, fontSize: 13 }}>
-          {saved ? '已保存 ✓' : saving ? '保存中...' : '保存更改'}
-        </button>
-      </form>
+    <div className="card card-body" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      <div>
+        <label style={labelStyle}>邮箱</label>
+        <input value={user?.email ?? ''} readOnly style={{ ...inputStyle, opacity: 0.6, cursor: 'not-allowed' }} />
+        <p style={{ fontSize: 11, color: 'var(--text-dim)', marginTop: 4 }}>邮箱不可修改</p>
+      </div>
+      <div>
+        <label style={labelStyle}>注册时间</label>
+        <input value={user?.created_at ? new Date(user.created_at * 1000).toLocaleDateString('zh-CN') : ''} readOnly
+          style={{ ...inputStyle, opacity: 0.6, cursor: 'not-allowed' }} />
+      </div>
+      <div>
+        <label style={labelStyle}>订阅计划</label>
+        <span className="chip chip-neutral">免费版</span>
+      </div>
     </div>
   )
 }
@@ -183,49 +152,62 @@ function PreferencesTab() {
   )
 }
 
-function SecurityTab({ user }: { user: User | null }) {
+function SecurityTab({ user }: { user: AuthUser | null }) {
+  const router = useRouter()
   const [current, setCurrent] = useState('')
   const [newPw, setNewPw] = useState('')
   const [confirm, setConfirm] = useState('')
   const [loading, setLoading] = useState(false)
   const [msg, setMsg] = useState('')
-  const supabase = createClient()
-
-  const isOAuth = user?.app_metadata?.provider !== 'email'
 
   async function handleChangePassword(e: React.FormEvent) {
     e.preventDefault()
     if (newPw !== confirm) { setMsg('两次密码不一致'); return }
-    if (newPw.length < 8) { setMsg('新密码至少 8 位'); return }
+    if (newPw.length < PASSWORD_MIN) { setMsg(`新密码至少 ${PASSWORD_MIN} 个字符`); return }
     setLoading(true); setMsg('')
-    const { error } = await supabase.auth.updateUser({ password: newPw })
-    if (error) { setMsg(error.message) } else { setMsg('密码已更新'); setCurrent(''); setNewPw(''); setConfirm('') }
-    setLoading(false)
+    try {
+      await changePassword(current, newPw)
+      setMsg('密码已更新，其它设备已退出登录'); setCurrent(''); setNewPw(''); setConfirm('')
+    } catch (err) {
+      setMsg((err as Error).message)
+    } finally { setLoading(false) }
+  }
+
+  async function handleLogoutAll() {
+    if (!window.confirm('退出所有设备上的登录（包括当前浏览器）？')) return
+    try { await logoutAll() } catch { /* 忽略 */ }
+    notifyAuthChanged()
+    router.push('/login')
   }
 
   return (
     <div className="card card-body" style={{ display: 'flex', flexDirection: 'column', gap: 24 }}>
-      {isOAuth ? (
-        <p style={{ fontSize: 13, color: 'var(--text-mute)' }}>
-          你使用 Google 登录，无需设置密码。
-        </p>
-      ) : (
-        <form onSubmit={handleChangePassword} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-          <h3 style={{ fontSize: 14, fontWeight: 600 }}>修改密码</h3>
-          <div>
-            <label style={labelStyle}>新密码（至少 8 位）</label>
-            <input type="password" value={newPw} onChange={e => setNewPw(e.target.value)} required style={inputStyle} placeholder="••••••••" />
-          </div>
-          <div>
-            <label style={labelStyle}>确认新密码</label>
-            <input type="password" value={confirm} onChange={e => setConfirm(e.target.value)} required style={inputStyle} placeholder="••••••••" />
-          </div>
-          {msg && <p style={{ fontSize: 12, color: msg.includes('已更新') ? 'var(--up)' : 'var(--down)' }}>{msg}</p>}
-          <button type="submit" disabled={loading} className="btn btn-primary" style={{ alignSelf: 'flex-start', height: 34, fontSize: 13 }}>
-            {loading ? '更新中...' : '更新密码'}
-          </button>
-        </form>
-      )}
+      <form onSubmit={handleChangePassword} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+        <h3 style={{ fontSize: 14, fontWeight: 600 }}>修改密码{user ? `（${user.email}）` : ''}</h3>
+        <div>
+          <label style={labelStyle}>当前密码</label>
+          <input type="password" value={current} onChange={e => setCurrent(e.target.value)} required autoComplete="current-password" style={inputStyle} placeholder="••••••••" />
+        </div>
+        <div>
+          <label style={labelStyle}>新密码（至少 {PASSWORD_MIN} 个字符）</label>
+          <input type="password" value={newPw} onChange={e => setNewPw(e.target.value)} required autoComplete="new-password" style={inputStyle} placeholder="••••••••" />
+        </div>
+        <div>
+          <label style={labelStyle}>确认新密码</label>
+          <input type="password" value={confirm} onChange={e => setConfirm(e.target.value)} required autoComplete="new-password" style={inputStyle} placeholder="••••••••" />
+        </div>
+        {msg && <p style={{ fontSize: 12, color: msg.includes('已更新') ? 'var(--up)' : 'var(--down)' }}>{msg}</p>}
+        <button type="submit" disabled={loading} className="btn btn-primary" style={{ alignSelf: 'flex-start', height: 34, fontSize: 13 }}>
+          {loading ? '更新中...' : '更新密码'}
+        </button>
+      </form>
+
+      <div style={{ borderTop: '1px solid var(--border)', paddingTop: 20 }}>
+        <h3 style={{ fontSize: 14, fontWeight: 600, marginBottom: 8 }}>登录设备</h3>
+        <button onClick={handleLogoutAll} className="btn btn-ghost" style={{ height: 34, fontSize: 13 }}>
+          退出所有设备
+        </button>
+      </div>
 
       <div style={{ borderTop: '1px solid var(--border)', paddingTop: 20 }}>
         <h3 style={{ fontSize: 14, fontWeight: 600, marginBottom: 8 }}>危险操作</h3>

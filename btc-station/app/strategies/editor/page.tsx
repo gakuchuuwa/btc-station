@@ -739,13 +739,9 @@ export default function EditorPage() {
                   setAiReporting(true);
                   setAiReport("");
                   try {
-                    const { createClient } = await import("@/lib/supabase/client");
-                    const sb = createClient();
-                    const { data } = await sb.auth.getSession();
-                    const auth = `Bearer ${data.session?.access_token ?? ""}`;
                     const res = await fetch("/py-api/api/ai/report", {
                       method: "POST",
-                      headers: { "Content-Type": "application/json", Authorization: auth },
+                      headers: { "Content-Type": "application/json" },
                       body: JSON.stringify({ metrics: btResult }),
                     });
                     if (!res.ok || !res.body) throw new Error(res.status === 401 ? "请先登录" : res.status === 429 ? "今日 AI 次数已达上限" : "请求失败");

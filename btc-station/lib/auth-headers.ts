@@ -1,12 +1,9 @@
-/** 后端需要登录的接口统一带上 Supabase access token。 */
+/**
+ * 后端需要登录的接口：会话在 HttpOnly Cookie 里，同源 fetch('/py-api/...') 会自动携带，
+ * 这里只负责 Content-Type。保留函数名，调用方不用改。
+ */
 export async function authHeaders(json = true): Promise<Record<string, string>> {
-  const { createClient } = await import("@/lib/supabase/client");
-  const sb = createClient();
-  const { data } = await sb.auth.getSession();
-  const token = data.session?.access_token ?? "";
-  const h: Record<string, string> = { Authorization: `Bearer ${token}` };
-  if (json) h["Content-Type"] = "application/json";
-  return h;
+  return json ? { 'Content-Type': 'application/json' } : {}
 }
 
 /** 把后端错误（FastAPI detail 可能是字符串或校验数组）转成一句中文提示。 */

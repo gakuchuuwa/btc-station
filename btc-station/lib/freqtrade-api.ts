@@ -4,12 +4,9 @@
 
 const BASE = "/py-api/api";
 
+// 会话在 HttpOnly Cookie 里（自有账号体系），同源请求自动携带
 async function authHeaders(): Promise<HeadersInit> {
-  const { createClient } = await import("@/lib/supabase/client");
-  const sb = createClient();
-  const { data } = await sb.auth.getSession();
-  const token = data.session?.access_token ?? "";
-  return { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+  return { "Content-Type": "application/json" };
 }
 
 // ── Templates ─────────────────────────────────────────────────────────────────

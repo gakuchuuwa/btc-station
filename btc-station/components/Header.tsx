@@ -1,11 +1,9 @@
 'use client'
 
 import { useEffect, useRef, useState } from 'react'
-import type { AuthChangeEvent, Session } from '@supabase/supabase-js'
 import Link from 'next/link'
 import { usePathname, useRouter } from 'next/navigation'
-import { createClient, isSupabaseConfigured } from '@/lib/supabase/client'
-import type { User } from '@supabase/supabase-js'
+import { getMe, logout, type AuthUser } from '@/lib/auth-client'
 import { formatUsd, formatPercent } from '@/lib/format'
 
 const NAV = [
@@ -27,10 +25,9 @@ interface TickerInfo {
 export default function Header() {
   const pathname = usePathname()
   const router = useRouter()
-  const [user, setUser] = useState<User | null>(null)
+  const [user, setUser] = useState<AuthUser | null>(null)
   const [showMenu, setShowMenu] = useState(false)
   const menuRef = useRef<HTMLDivElement>(null)
-  const supabase = createClient()
 
   // Ticker 实时数据
   const [tick, setTick] = useState<TickerInfo | null>(null)
@@ -58,13 +55,12 @@ export default function Header() {
 
   // Auth
   useEffect(() => {
-    if (!isSupabaseConfigured) return
-    supabase.auth.getUser().then(({ data }: { data: { user: User | null } }) => setUser(data.user))
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event: AuthChangeEvent, session: Session | null) => {
-      setUser(session?.user ?? null)
-    })
-    return () => subscription.unsubscribe()
-  }, [])
+    // 自有账号体系：会话在 HttpOnly Cookie 里，用 /api/auth/me 判断登录状态
+    const refresh = () => { getMe().then(setUser) }
+    refresh()
+    window.addEventListener('auth-changed', refresh)
+    return () => window.removeEventListener('auth-changed', refresh)
+  }, [pathname])
 
   // 点外面关闭菜单
   useEffect(() => {
@@ -76,7 +72,8 @@ export default function Header() {
   }, [])
 
   async function handleSignOut() {
-    await supabase.auth.signOut()
+    try { await logout() } catch { /* 会话已失效也照样清理前端状态 */ }
+    setUser(null)
     setShowMenu(false)
     router.push('/')
     router.refresh()
@@ -149,9 +146,7 @@ export default function Header() {
                   border: 'none', display: 'flex', alignItems: 'center', justifyContent: 'center',
                 }}
               >
-                {user.user_metadata?.avatar_url ? (
-                  <img src={user.user_metadata.avatar_url} alt="" style={{ width: 28, height: 28, borderRadius: '50%', objectFit: 'cover' }} />
-                ) : avatarLetter}
+                {avatarLetter}
               </button>
               {showMenu && (
                 <div style={{
@@ -161,7 +156,7 @@ export default function Header() {
                 }}>
                   <div style={{ padding: '10px 14px', borderBottom: '1px solid var(--border)' }}>
                     <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text)' }}>
-                      {user.user_metadata?.full_name ?? '用户'}
+                      {user.email.split('@')[0]}
                     </div>
                     <div style={{ fontSize: 11, color: 'var(--text-mute)', marginTop: 2 }}>{user.email}</div>
                   </div>

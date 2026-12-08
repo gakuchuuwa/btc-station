@@ -1,47 +1,22 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { createServerClient, type CookieMethodsServer } from '@supabase/ssr'
 
 const PROTECTED_ROUTES = ['/account', '/strategies', '/backtest']
+// 与后端 AUTH_COOKIE_NAME 保持一致（默认 ql_session）
+const SESSION_COOKIE = process.env.NEXT_PUBLIC_AUTH_COOKIE_NAME || 'ql_session'
 
-export async function middleware(req: NextRequest) {
-  const res = NextResponse.next()
-
-  // Supabase 未配置时跳过认证检查
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL
-  const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
-  if (!url || !key) return res
-
-  const supabase = createServerClient(url, key, {
-    cookies: {
-      getAll() { return req.cookies.getAll() },
-      setAll(cookiesToSet: { name: string; value: string; options: any }[]) {
-        cookiesToSet.forEach(({ name, value, options }) => {
-          req.cookies.set(name, value)
-          res.cookies.set(name, value, options)
-        })
-      },
-    },
-  })
-
-  let user = null
-  try {
-    const { data } = await supabase.auth.getUser()
-    user = data.user
-  } catch (err) {
-    console.error('Supabase auth error:', err)
-    // Clear the potentially corrupted cookie
-    res.cookies.delete('sb-tzungyasbhsdwojvbokc-auth-token')
-  }
+/**
+ * 只做"有没有会话 Cookie"的快速判断，用来把未登录用户引到登录页。
+ * 会话是否真的有效由后端每个接口自己校验（Cookie 是 HttpOnly 不透明令牌，这里无法也无需验证）。
+ */
+export function middleware(req: NextRequest) {
   const pathname = req.nextUrl.pathname
-
   const isProtected = PROTECTED_ROUTES.some(route => pathname.startsWith(route))
-  if (isProtected && !user) {
+  if (isProtected && !req.cookies.get(SESSION_COOKIE)?.value) {
     const loginUrl = new URL('/login', req.url)
     loginUrl.searchParams.set('next', pathname)
     return NextResponse.redirect(loginUrl)
   }
-
-  return res
+  return NextResponse.next()
 }
 
 export const config = {
