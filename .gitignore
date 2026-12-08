@@ -42,3 +42,7 @@ logs/
 scratch/
 backend/scratch/
 claudedocs/
+
+# 自有账号体系：本机账号库与每用户项目目录（含用户数据，不进 git）
+backend/auth_data/
+backend/user_projects/
