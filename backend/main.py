@@ -5,11 +5,17 @@ load_dotenv(pathlib.Path(__file__).parent / ".env")
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 from typing import Dict, Any
 from data_feeder import DataFeeder
 from strategy import VectorBTTurtle
 from dynamic_runner import run_dynamic_code
+from fastapi import Depends
+from api_v31 import current_user
+from sandbox_runner import SandboxError, run_in_sandbox, prewarm as sandbox_prewarm
+from timeframes import ALLOWED_TIMEFRAMES, check_timeframe
+import usage_limits
+import os
 import json
 import io
 import csv
@@ -29,15 +35,22 @@ from pattern_report import router as pattern_report_router
 # Dashboard 市场总览 / 链上 / 宏观
 from dashboard_api import router as dashboard_router
 
+# AI 策略生成（Claude）+ 收款占位
+from ai_strategy import router as ai_router
+from billing_api import router as billing_router
+
 feeder = DataFeeder('okx')
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Startup: Run the data preloader in a background thread
     print("[System] Starting background data syncer...")
-    thread = threading.Thread(target=feeder.preload_cache, kwargs={'symbol': 'BTC/USDT:USDT', 'timeframes': ['1h', '4h', '1d']})
+    thread = threading.Thread(target=feeder.preload_cache, kwargs={'symbol': 'BTC/USDT:USDT', 'timeframes': ['1h', '4h', '1d', '15m']})
     thread.daemon = True
     thread.start()
+    # 预热一个回测沙箱子进程（冷启动 import vectorbt 要 10~40 秒）
+    if os.environ.get("SANDBOX_PREWARM", "1") == "1":
+        threading.Thread(target=sandbox_prewarm, daemon=True).start()
     yield
     # Shutdown
     print("[System] Shutting down...")
@@ -46,7 +59,12 @@ app = FastAPI(title="BTC Station API", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    # 只允许白名单来源（CORS_ALLOW_ORIGINS，逗号分隔）
+    allow_origins=[o.strip() for o in os.environ.get(
+        "CORS_ALLOW_ORIGINS",
+        "https://quant-lab.org,https://www.quant-lab.org,https://btc-station.vercel.app,"
+        "http://localhost:3000,http://127.0.0.1:3000",
+    ).split(",") if o.strip()],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -63,11 +81,21 @@ app.include_router(pattern_report_router, prefix="/api")
 # Dashboard 市场总览 / 链上 / 宏观
 app.include_router(dashboard_router, prefix="/api")
 
+app.include_router(ai_router, prefix="/api")
+app.include_router(billing_router, prefix="/api")
+
 class StrategyRequest(BaseModel):
     code: str
     symbol: str = 'BTC/USDT'
     timeframe: str = '1h'
     parameters: dict = {}
+
+    @field_validator("timeframe")
+    @classmethod
+    def _tf(cls, v):
+        if v not in ALLOWED_TIMEFRAMES:
+            raise ValueError("只允许 15m / 1h / 4h / 1d")
+        return v
 
 class GridParam(BaseModel):
     start: float
@@ -88,6 +116,13 @@ class OptimizeRequest(BaseModel):
     # 用途：让调参跑在与实盘一致的配置上（起始牛熊、通道平仓开关、data_start_date 等），
     # 否则这些项只能取策略代码里的默认值，调参环境与实盘环境可能不一致。
     base_params: Dict[str, Any] = {}
+
+    @field_validator("timeframe")
+    @classmethod
+    def _tf(cls, v):
+        if v not in ALLOWED_TIMEFRAMES:
+            raise ValueError("只允许 15m / 1h / 4h / 1d")
+        return v
 
 # In-memory store for last optimization results (for CSV export)
 _last_optimization_results: list = []
@@ -784,20 +819,18 @@ def _lru_set(cache: dict, key: str, value, limit: int = 50):
         cache.pop(next(iter(cache)), None)
 
 @app.post("/api/backtest/dynamic")
-def run_dynamic_strategy(request: StrategyRequest):
+def run_dynamic_strategy(request: StrategyRequest, user_id: str = Depends(current_user)):
     """
-    无需 Supabase / 无需登录 / 无需保存 —— 直接拿代码跑出结果。
+    需要登录；每人每日有次数上限。用户代码在独立子进程沙箱里执行（sandbox_runner.py）。
     """
     try:
+        usage_limits.consume(user_id, "backtest")
         symbol_swap = request.symbol.replace('BTC/USDT', 'BTC/USDT:USDT')
-        df = feeder.get_local_data(symbol_swap, request.timeframe)
-        if df.empty:
-            raise HTTPException(status_code=503, detail="Data is syncing in the background. Please try again in 10 seconds.")
-
         params_with_tf = {**(request.parameters or {}), "_timeframe": request.timeframe}
-        portfolio_data, error_msg = run_dynamic_code(request.code, df, params_with_tf, timeframe=request.timeframe)
-        if error_msg:
-            raise HTTPException(status_code=400, detail=error_msg)
+        try:
+            portfolio_data = run_in_sandbox(request.code, symbol_swap, request.timeframe, params_with_tf)
+        except SandboxError as e:
+            raise HTTPException(status_code=e.status, detail=str(e))
 
         import uuid as _uuid
         from csv_converter import vectorbt_to_tv_csv
@@ -872,6 +905,7 @@ def get_k_lines(symbol: str = 'BTC/USDT', timeframe: str = '1h', limit: int = 10
     Endpoint to fetch K-lines. 
     In SaaS mode, this strictly reads from the local cache powered by the background syncer.
     """
+    check_timeframe(timeframe)
     try:
         df = None
         if symbol == 'BTC/USDT':
@@ -937,23 +971,28 @@ class FtmoScanRequest(BaseModel):
     initial_capital: float = 27000.0
     rules: dict = {}  # 可覆盖 FTMO_SWING_DEFAULTS（daily_loss_pct / total_loss_pct / profit_target_pct 等）
 
+    @field_validator("timeframe")
+    @classmethod
+    def _tf(cls, v):
+        if v not in ALLOWED_TIMEFRAMES:
+            raise ValueError("只允许 15m / 1h / 4h / 1d")
+        return v
+
 
 @app.post("/api/backtest/ftmo_scan")
-def run_ftmo_scan(request: FtmoScanRequest):
+def run_ftmo_scan(request: FtmoScanRequest, user_id: str = Depends(current_user)):
     """
     跑一次回测，然后对 equity + trades 做 FTMO Swing 合规扫描。
     返回 4 大核心指标：每日亏损、总亏损、滚动起点、连亏 + 蒙特卡洛通过率。
     """
     try:
+        usage_limits.consume(user_id, "backtest")
         symbol_swap = request.symbol.replace('BTC/USDT', 'BTC/USDT:USDT')
-        df = feeder.get_local_data(symbol_swap, request.timeframe)
-        if df.empty:
-            raise HTTPException(status_code=503, detail="数据同步中，10秒后重试")
-
         params = {**(request.parameters or {}), "_timeframe": request.timeframe}
-        portfolio_data, error_msg = run_dynamic_code(request.code, df, params, timeframe=request.timeframe)
-        if error_msg:
-            raise HTTPException(status_code=400, detail=error_msg)
+        try:
+            portfolio_data = run_in_sandbox(request.code, symbol_swap, request.timeframe, params)
+        except SandboxError as e:
+            raise HTTPException(status_code=e.status, detail=str(e))
 
         equity = portfolio_data.get("equity", [])
         trades = portfolio_data.get("trades", [])
@@ -984,26 +1023,7 @@ def get_ftmo_defaults():
     return {"rule_set": "FTMO_Swing", "defaults": FTMO_SWING_DEFAULTS}
 
 
-class AiChatRequest(BaseModel):
-    api_key: str
-    messages: list
-
-
-@app.post("/api/ai/chat")
-async def ai_chat(request: AiChatRequest):
-    """策略编辑器 AI 助手（BYOK，Key 由前端每次传入、不落盘）。SSE 推送 {delta} / {error} / [DONE]。"""
-    from ai_agent import stream_chat
-
-    async def event_gen():
-        try:
-            async for delta in stream_chat(request.api_key, request.messages):
-                yield f"data: {json.dumps({'delta': delta}, ensure_ascii=False)}\n\n"
-        except Exception as e:
-            yield f"data: {json.dumps({'error': str(e)}, ensure_ascii=False)}\n\n"
-        yield "data: [DONE]\n\n"
-
-    return StreamingResponse(event_gen(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+# AI 路由见 ai_strategy.py（/api/ai/strategy-chat、/api/ai/report），旧的 OpenAI BYOK /api/ai/chat 已移除。
 
 
 if __name__ == '__main__':

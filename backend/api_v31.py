@@ -13,7 +13,7 @@ from typing import Optional, Dict
 from dynamic_runner import run_dynamic_code
 from data_feeder import DataFeeder
 
-from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect, Depends
+from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect, Depends, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, field_validator
 
@@ -161,9 +161,6 @@ def _get_user_id(authorization: str | None = None) -> str:
     必须经 Supabase Auth 接口验证签名与有效期，禁止仅 Base64 解码就信任 sub。
     验证通过的 token 在内存缓存最多 5 分钟，避免每次请求都访问 Supabase。
     """
-    if DEV_MODE:
-        return _ensure_dev_user()
-
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="未登录")
     token = authorization.split(" ", 1)[1].strip()
@@ -207,7 +204,35 @@ def _get_user_id(authorization: str | None = None) -> str:
 
 from fastapi import Header
 
-async def current_user(authorization: str = Header(default=None)) -> str:
+_PUBLIC_PROXY_HEADERS = ("cf-connecting-ip", "cf-ray", "cf-ipcountry", "cdn-loop")
+_dev_warned = False
+
+
+def _dev_mode_active(request: Request | None) -> bool:
+    """DEV_MODE 跳过鉴权的额外闸门（不改 .env 里 DEV_MODE 的值）：
+    1. 必须同时设置 DEV_MODE_LOCAL_ONLY=1；
+    2. 请求不能带 Cloudflare 头（经隧道 api.quant-lab.org 进来的公网请求一律走正常鉴权）；
+    3. 直连来源必须是本机回环地址。
+    """
+    global _dev_warned
+    if not DEV_MODE:
+        return False
+    if os.environ.get("DEV_MODE_LOCAL_ONLY", "").strip() != "1":
+        if not _dev_warned:
+            logger.warning("[DEV] .env 里 DEV_MODE=true，但未设置 DEV_MODE_LOCAL_ONLY=1，已忽略 DEV_MODE，正常鉴权")
+            _dev_warned = True
+        return False
+    if request is None:
+        return False
+    if any(h in request.headers for h in _PUBLIC_PROXY_HEADERS):
+        return False
+    host = request.client.host if request.client else ""
+    return host in ("127.0.0.1", "::1", "localhost", "testclient")
+
+
+async def current_user(request: Request, authorization: str = Header(default=None)) -> str:
+    if _dev_mode_active(request):
+        return _ensure_dev_user()
     return _get_user_id(authorization)
 
 
@@ -243,7 +268,7 @@ class BacktestSubmit(BaseModel):
     @field_validator("timeframe")
     @classmethod
     def valid_timeframe(cls, v):
-        allowed = {"1m", "5m", "15m", "1h", "4h", "1d"}
+        allowed = {"15m", "1h", "4h", "1d"}
         if v not in allowed:
             raise ValueError(f"无效周期，允许: {allowed}")
         return v
@@ -317,6 +342,8 @@ async def delete_strategy(sid: str, user_id: str = Depends(current_user)):
 @router.get("/candles/{timeframe}")
 async def get_cached_candles(timeframe: str, market: str = "swap"):
     """返回本地缓存的 BTC K 线。默认永续（与回测同源），market=spot 读现货。"""
+    from timeframes import check_timeframe
+    check_timeframe(timeframe)
     import pandas as pd
     feeder = DataFeeder('okx')
     if market == "spot":

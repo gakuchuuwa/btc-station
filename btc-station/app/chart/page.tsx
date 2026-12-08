@@ -19,6 +19,7 @@ import type { Market } from '@/lib/okx'
 import StrategyTesterPanel from '@/components/StrategyTesterPanel'
 import { DEFAULT_INITIAL_CAPITAL } from '@/lib/backtest/constants'
 import { buildBacktestParameters } from '@/lib/backtest/params'
+import { authHeaders } from '@/lib/auth-headers'
 
 // ============================
 // 指标计算（客户端 JS）
@@ -128,7 +129,8 @@ function calcOBV(closes: number[], volumes: number[]): number[] {
 // ============================
 // 型定義
 // ============================
-const TIMEFRAMES = ['1m', '5m', '15m', '1h', '4h', '1d', '1w']
+// 平台只支持 15m / 1h / 4h / 1d 四档
+const TIMEFRAMES = ['15m', '1h', '4h', '1d']
 const TF_LABELS: Record<string, string> = {
   '1m': '1分', '5m': '5分', '15m': '15分',
   '1h': '1时', '4h': '4时', '1d': '日', '1w': '周',
@@ -1498,12 +1500,12 @@ export default function ChartPage() {
       if (!templateRes.ok) throw new Error('无法加载策略模板')
       const { code } = await templateRes.json()
 
-      // Step 2: run backtest via stateless /api/backtest/dynamic (no auth, no DB)
+      // Step 2: /api/backtest/dynamic（需要登录，沙箱执行，不落库）
       setTesterLogs([`▶ 提交回测：${tf} | $${capital.toLocaleString()}`])
 
       const btRes = await fetch(`/py-api/api/backtest/dynamic`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: await authHeaders(),
         body: JSON.stringify({
           code,
           symbol: 'BTC/USDT',
@@ -1618,11 +1620,11 @@ export default function ChartPage() {
 
         // FTMO 扫描：用已有的 equity + trades 数据，不需要再跑一次回测
         const initCap = m.initial_capital ?? capital
-        fetch('/py-api/api/backtest/ftmo_scan', {
+        authHeaders().then(h => fetch('/py-api/api/backtest/ftmo_scan', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: h,
           body: JSON.stringify({ code, symbol: 'BTC/USDT', timeframe: tf, parameters: btParams }),
-        })
+        }))
           .then(r => r.ok ? r.json() : null)
           .then(data => { if (data?.ftmo_scan) setTesterFtmoScan(data.ftmo_scan) })
           .catch(() => {})

@@ -114,12 +114,19 @@ diff = pf.value().iloc[-1] - (init_cash + realized)
 
 ```
 前端 POST /py-api/api/backtest/dynamic
-  → FastAPI dynamic_runner.py 内存执行 VectorBT
+  → FastAPI sandbox_runner.py 独立子进程 → dynamic_runner.py 执行 VectorBT
   → 同步返回 metrics / trades / indicators
   → 前端直接渲染
 ```
 
-不经过数据库，不需要登录，不需要保存策略，无状态。
+不经过数据库，不需要保存策略，无状态。**需要登录**（前端带 Supabase Token：`Authorization: Bearer ...`），每人每日有次数上限（`BACKTEST_DAILY_LIMIT`）。
+只允许 15m / 1h / 4h / 1d 四档周期。`.env` 里 `DEV_MODE=true` 只有同时设置 `DEV_MODE_LOCAL_ONLY=1` 且请求来自本机、不经 Cloudflare 隧道时才跳过鉴权。
+
+### AI 策略生成（第一期）
+
+- `POST /api/ai/strategy-chat`：Claude 只输出 `strategies/Pattern4HTemplate.py` 的参数 JSON（schema 见 `strategy_template.py`），校验 → 渲染代码 → 沙箱回测，失败自动修复最多 2 次。
+- `POST /api/ai/report`：回测报告中文解读。
+- 计费：`ledger.py` 预付按量（真实 token × 固定加价），表结构见 `migrations/20261208_ai_ledger.sql`。
 
 ### ⚠️ 回测与调参铁律（必守）
 

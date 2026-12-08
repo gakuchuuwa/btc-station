@@ -83,9 +83,14 @@ class TestCoreRegression(unittest.TestCase):
             api_v31.DEV_MODE = old
 
     def _run_template(self, name):
-        r = client.post("/api/backtest/dynamic", json={
-            "code": _template(name), "symbol": "BTC/USDT", "timeframe": "4h", "parameters": {},
-        })
+        # 回测接口已要求登录：测试里用依赖覆盖模拟一个已登录用户
+        main.app.dependency_overrides[api_v31.current_user] = lambda: "test-user"
+        try:
+            r = client.post("/api/backtest/dynamic", json={
+                "code": _template(name), "symbol": "BTC/USDT", "timeframe": "4h", "parameters": {},
+            })
+        finally:
+            main.app.dependency_overrides.pop(api_v31.current_user, None)
         self.assertEqual(r.status_code, 200, r.text[:300])
         return r.json()
 
