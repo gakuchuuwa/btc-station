@@ -1,5 +1,5 @@
 """
-AI 策略模板约束：Pattern 4H 模板（strategies/Pattern4HTemplate.py）的槽位 schema、严格校验与代码渲染。
+AI 策略模板约束：通用策略模板（strategies/GenericTemplate.py）的槽位 schema、严格校验与代码渲染。
 
 AI 只能返回一个 JSON 对象，填写这里声明的槽位；任何未知字段、越界数值、非法枚举或夹带代码的输出一律拒绝。
 自由代码路径只保留给登录用户在编辑器里手动编写，AI 输出永远走这里。
@@ -11,12 +11,14 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-TEMPLATE_ID = "Pattern4HTemplate"
+TEMPLATE_ID = "GenericTemplate"
 TEMPLATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "strategies", f"{TEMPLATE_ID}.py")
 
 ALLOWED_TIMEFRAMES = ("15m", "1h", "4h", "1d")
-AddMode = Literal["追踪激活即加", "突破前高才加", "转P1(空P4)才加", "不加仓"]
-MaType = Literal["RMA", "SMA", "EMA", "WMA", "VWMA"]
+DirectionMode = Literal["long_only", "short_only", "both"]
+EntryType = Literal["ma_cross", "channel_breakout", "rsi", "bollinger"]
+MaType = Literal["SMA", "EMA"]
+BbMode = Literal["breakout", "reversion"]
 
 # AI 输出的最大字节数（防止超长输出夹带内容）
 MAX_AI_OUTPUT_CHARS = 20000
@@ -26,85 +28,59 @@ def _f(default, ge, le, desc):
     return Field(default, ge=ge, le=le, description=f"{desc}（范围 {ge}~{le}，默认 {default}）")
 
 
-class Pattern4HSlots(BaseModel):
-    """Pattern 4H 模板的全部可调槽位。字段名与模板里的 p.get("参数名", 默认值) 一一对应。"""
+class GenericSlots(BaseModel):
+    """通用策略模板的全部可调槽位。字段名与模板里的 p.get("参数名", 默认值) 一一对应。"""
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    # 形态开关
-    enable_p1_long: bool = Field(True, description="P1 多头排列突破做多")
-    enable_p2_long: bool = Field(True, description="P2 回调后 MACD 金叉做多")
-    enable_p3_long: bool = Field(True, description="P3 回调后 MACD 金叉做多")
-    enable_p4_short: bool = Field(True, description="P4 空头排列跌破做空")
-    enable_p5_short: bool = Field(True, description="P5 反弹后 MACD 死叉做空")
-    enable_p6_long: bool = Field(True, description="P6 突破做多")
-    # 形态仓位倍数
-    mult_p1_l: float = _f(1.0, 0.0, 3.0, "P1 做多仓位倍数")
-    mult_p2_l: float = _f(1.0, 0.0, 3.0, "P2 做多仓位倍数")
-    mult_p3_l: float = _f(1.0, 0.0, 3.0, "P3 做多仓位倍数")
-    mult_p4_s: float = _f(1.0, 0.0, 3.0, "P4 做空仓位倍数")
-    mult_p5_s: float = _f(1.0, 0.0, 3.0, "P5 做空仓位倍数")
-    mult_p6_l: float = _f(1.0, 0.0, 3.0, "P6 做多仓位倍数")
-    # 突破通道 / SSL 通道
-    system2_period: int = _f(144, 24, 400, "S2 唐奇安突破周期（K线根数）")
-    ma1_length: int = _f(144, 10, 600, "SSL 通道1（短）均线周期")
-    ma1_type: MaType = Field("RMA", description="SSL 通道1 均线类型")
-    ma3_length: int = _f(576, 20, 1500, "SSL 通道2（长）均线周期，必须大于通道1")
-    ma3_type: MaType = Field("RMA", description="SSL 通道2 均线类型")
-    # MACD / OBV
-    macd_fast: int = _f(13, 2, 50, "MACD 快线周期，必须小于慢线")
-    macd_slow: int = _f(21, 3, 100, "MACD 慢线周期")
-    macd_signal: int = _f(8, 2, 50, "MACD 信号线周期")
-    enable_obv_filter: bool = Field(True, description="非对称 OBV 过滤 MACD 接力单")
-    obv_length: int = _f(13, 2, 100, "OBV 振荡器 EMA 周期")
-    enable_obv_breakout_exempt: bool = Field(True, description="突破信号（P1/P4/P6）豁免 OBV")
-    # 资金管理
-    base_risk_percent: float = _f(5.0, 0.1, 10.0, "每笔基础风险占本金百分比")
-    real_capital: float = _f(20000.0, 1000.0, 1000000.0, "计算仓位用的固定本金（USDT）")
-    # 加仓 P7
-    pyramid_enable: bool = Field(True, description="启用加仓")
-    pyramid_max_count_long: int = _f(1, 0, 1, "多头最大加仓次数")
-    pyramid_max_count_short: int = _f(0, 0, 1, "空头最大加仓次数")
-    add_mode_p1: AddMode = Field("追踪激活即加", description="P1 底仓加仓方式")
-    add_mode_p2: AddMode = Field("转P1(空P4)才加", description="P2 底仓加仓方式")
-    add_mode_p3: AddMode = Field("追踪激活即加", description="P3 底仓加仓方式")
-    add_mode_p4: AddMode = Field("突破前高才加", description="P4 底仓加仓方式（空）")
-    add_mode_p5: AddMode = Field("不加仓", description="P5 底仓加仓方式（空）")
-    add_mode_p6: AddMode = Field("追踪激活即加", description="P6 底仓加仓方式")
-    mult_p7: float = _f(1.7, 0.0, 3.0, "P7 加仓仓位倍数")
-    # 价格止损
-    enable_realtime_stop: bool = Field(True, description="启用盘中百分比止损")
-    realtime_stop_percent: float = _f(4.0, 1.0, 10.0, "盘中止损比例（%）")
-    enable_add_cap: bool = Field(True, description="加仓后全仓亏损封顶")
-    add_cap_r: float = _f(2.25, 0.5, 5.0, "加仓后全仓最大亏损（倍 R）")
-    enable_base_cap: bool = Field(True, description="底仓亏损封顶")
-    base_cap_r: float = _f(2.0, 0.5, 5.0, "底仓最大亏损（倍 R）")
-    enable_pre_stop: bool = Field(True, description="入场/加仓当根预挂止损")
-    # ATR 止损 / 追踪
-    atr_period: int = _f(55, 5, 200, "ATR 周期")
-    atr_mult_init: float = _f(2.0, 0.5, 10.0, "ATR 初始止损倍数（也决定仓位大小）")
-    atr_mult_long_trail: float = _f(11.0, 0.5, 20.0, "多头 ATR 追踪止损倍数")
-    atr_mult_short_trail: float = _f(3.0, 0.5, 20.0, "空头 ATR 追踪止损倍数")
-    enable_trailing_stop: bool = Field(True, description="启用追踪止损")
-    profit_atr_mult_long: float = _f(4.0, 0.5, 20.0, "多头追踪止损激活所需浮盈（ATR 倍数）")
-    profit_atr_mult_short: float = _f(5.0, 0.5, 20.0, "空头追踪止损激活所需浮盈（ATR 倍数）")
-    use_breakeven: bool = Field(True, description="激活追踪时保本止损")
-    # 形态切换 / 通道离场
-    enable_p1_switch_exit: bool = Field(True, description="持多到过 P1 后形态切换平多")
-    enable_p4_switch_exit: bool = Field(True, description="持空到过 P4 后形态切换平空")
-    switch_exit_min_days: int = _f(1, 0, 30, "形态切换平仓的最短持仓天数")
-    enable_channel_exit: bool = Field(True, description="通道反向突破平仓总开关")
-    channel_exit_long: bool = Field(True, description="多头收盘跌破 S2 下轨平多")
-    channel_exit_short: bool = Field(True, description="空头收盘升破 S2 上轨平空")
+    # 方向与入场方式
+    direction: DirectionMode = Field("both", description="交易方向：long_only=只做多，short_only=只做空，both=多空都做")
+    entry_type: EntryType = Field(
+        "ma_cross",
+        description="入场方式（四选一）：ma_cross=均线交叉，channel_breakout=通道突破，rsi=RSI超买超卖，bollinger=布林带",
+    )
+
+    # 均线交叉参数
+    ma_type: MaType = Field("EMA", description="均线类型：SMA 或 EMA（仅 entry_type=ma_cross 生效）")
+    fast_period: int = _f(20, 2, 200, "快均线周期，必须小于慢均线周期")
+    slow_period: int = _f(60, 5, 500, "慢均线周期")
+
+    # 通道突破参数
+    channel_period: int = _f(55, 5, 300, "通道突破回看 K 线根数（N 根最高价/最低价）")
+
+    # RSI 参数
+    rsi_period: int = _f(14, 2, 100, "RSI 计算周期")
+    rsi_lower: float = _f(30.0, 5.0, 49.0, "RSI 超卖买入阈值，必须小于超买阈值")
+    rsi_upper: float = _f(70.0, 51.0, 95.0, "RSI 超买卖出/做空阈值")
+
+    # 布林带参数
+    bb_period: int = _f(20, 5, 200, "布林带中轨周期")
+    bb_std: float = _f(2.0, 0.5, 5.0, "布林带标准差倍数")
+    bb_mode: BbMode = Field("breakout", description="布林带模式：breakout=突破上轨做多/跌破下轨做空，reversion=跌破下轨做多/突破上轨做空")
+
+    # 可选趋势过滤
+    use_trend_filter: bool = Field(False, description="是否启用长均线趋势过滤（收盘在长均线之上才做多、之下才做空）")
+    trend_ma_period: int = _f(200, 20, 600, "趋势过滤长均线（EMA）周期")
+
+    # 出场与风控
+    atr_period: int = _f(14, 5, 100, "ATR 计算周期")
+    atr_sl_mult: float = _f(2.0, 0.5, 10.0, "ATR 初始止损倍数（同时用于计算止损距离与仓位）")
+    use_trailing_stop: bool = Field(True, description="是否启用 ATR 追踪止损")
+    atr_trail_mult: float = _f(2.5, 0.5, 15.0, "ATR 追踪止损倍数")
+    use_tp_r: bool = Field(False, description="是否启用按 R 倍数止盈")
+    tp_r_mult: float = _f(3.0, 0.5, 20.0, "止盈 R 倍数（相对初始止损距离）")
+    exit_on_reverse: bool = Field(True, description="出现反向入场信号时是否平仓")
+
+    # 仓位管理
+    risk_percent: float = _f(2.0, 0.1, 5.0, "单笔风险占当前权益百分比（%）")
+    max_leverage: float = _f(3.0, 0.5, 10.0, "最大名义杠杆上限")
+    initial_capital: float = _f(10000.0, 1000.0, 1000000.0, "回测初始本金（USDT）")
 
     @model_validator(mode="after")
     def _cross_checks(self):
-        if self.macd_fast >= self.macd_slow:
-            raise ValueError("macd_fast 必须小于 macd_slow")
-        if self.ma1_length >= self.ma3_length:
-            raise ValueError("ma1_length 必须小于 ma3_length")
-        if not any([self.enable_p1_long, self.enable_p2_long, self.enable_p3_long,
-                    self.enable_p4_short, self.enable_p5_short, self.enable_p6_long]):
-            raise ValueError("至少要启用一个入场形态")
+        if self.fast_period >= self.slow_period:
+            raise ValueError("fast_period 必须小于 slow_period")
+        if self.rsi_lower >= self.rsi_upper:
+            raise ValueError("rsi_lower 必须小于 rsi_upper")
         return self
 
 
@@ -123,10 +99,11 @@ class AIStrategyOutput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     action: Literal["fill_template", "answer_only"] = Field(
-        description="fill_template=按用户描述填写模板参数并回测；answer_only=只回答问题，params 原样给默认值")
+        description="fill_template=按用户描述填写模板参数并回测；answer_only=只回答问题，params 原样给默认值",
+    )
     reply: str = Field(max_length=1500, description="给用户的中文说明，不得包含任何代码")
     timeframe: Literal["15m", "1h", "4h", "1d"] = Field(description="回测 K 线周期")
-    params: Pattern4HSlots
+    params: GenericSlots
 
     @model_validator(mode="after")
     def _no_free_code(self):
@@ -162,17 +139,18 @@ def parse_ai_output(text: str) -> AIStrategyOutput:
         raise TemplateViolation("模板参数校验失败：" + "；".join(problems))
 
 
-def validate_slots(params: dict) -> Pattern4HSlots:
+def validate_slots(params: dict) -> GenericSlots:
     """手动/接口传入的模板参数校验（允许只给部分字段，其余取默认）。"""
     try:
-        return Pattern4HSlots.model_validate(params or {})
+        return GenericSlots.model_validate(params or {})
     except ValidationError as e:
         raise TemplateViolation("模板参数校验失败：" + "；".join(
-            f"{'.'.join(str(x) for x in err.get('loc', ()))}: {err.get('msg')}" for err in e.errors()[:8]))
+            f"{'.'.join(str(x) for x in err.get('loc', ()))}: {err.get('msg')}" for err in e.errors()[:8]
+        ))
 
 
 # ── 给 Claude 结构化输出用的 JSON Schema ─────────────────────────────────────
-# 结构化输出不支持 minimum/maximum 等数值约束，也限制可选字段数量（≤24），
+# 结构化输出不支持 minimum/maximum 等数值约束，也限制可选字段数量，
 # 所以这里把范围写进 description、所有字段都设为 required，范围由上面的 pydantic 严格复核。
 
 def _strip(schema):
@@ -213,8 +191,12 @@ def api_json_schema() -> dict:
 def slot_reference_text() -> str:
     """系统提示词里的槽位说明表（字段 / 类型 / 范围 / 默认值）。"""
     lines = []
-    for name, f in Pattern4HSlots.model_fields.items():
-        lines.append(f"- {name}: {f.description}")
+    for name, f in GenericSlots.model_fields.items():
+        desc = f.description or ""
+        if "默认" not in desc:  # 数值字段的说明里已带范围和默认值；开关和选项字段要补上，否则 AI 会自己猜（Haiku 会全关）
+            d = f.default
+            desc += f"（默认 {'开启 true' if d is True else '关闭 false' if d is False else d}）"
+        lines.append(f"- {name}: {desc}")
     return "\n".join(lines)
 
 
@@ -225,8 +207,8 @@ def load_template_code() -> str:
         return f.read()
 
 
-def render_code(slots: Pattern4HSlots) -> str:
-    """把模板里每个 p.get("槽位名", 默认值) 的默认值替换成校验后的值，得到可直接放进编辑器的完整代码。"""
+def render_code(slots: GenericSlots) -> str:
+    """把模板里每个 p.get("槽位名", 默认值) 的默认值替换成校验后的值，得到可直接回测的完整代码。"""
     code = load_template_code()
     for name, value in slots.model_dump().items():
         literal = repr(value) if not isinstance(value, str) else json.dumps(value, ensure_ascii=False)

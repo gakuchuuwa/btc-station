@@ -123,6 +123,26 @@ def current_user(request: Request, authorization: str = Header(default=None)) ->
     return auth_api.resolve_user_id(request, authorization)
 
 
+def _admin_emails() -> set[str]:
+    raw = os.environ.get("ADMIN_EMAILS", "")
+    return {e.strip().lower() for e in raw.split(",") if e.strip()}
+
+
+def is_admin_user(user_id: str) -> bool:
+    """与 admin_user 同一套判断：邮箱是否在 ADMIN_EMAILS 里。"""
+    from auth_store import get_store
+    user = get_store().get_user_by_id(user_id)
+    email = (user or {}).get("email", "").strip().lower()
+    return bool(email) and email in _admin_emails()
+
+
+def admin_user(user_id: str = Depends(current_user)) -> str:
+    """管理员依赖：已登录用户的邮箱必须在环境变量 ADMIN_EMAILS（逗号分隔）中，否则返回 403。"""
+    if not is_admin_user(user_id):
+        raise HTTPException(status_code=403, detail="该功能仅对管理员开放")
+    return user_id
+
+
 # ── Models ────────────────────────────────────────────────────────────────────
 
 class StrategyCreate(BaseModel):
@@ -170,7 +190,7 @@ class BacktestSubmit(BaseModel):
 # ── Strategy CRUD ─────────────────────────────────────────────────────────────
 
 @router.post("/strategies", status_code=201)
-async def create_strategy(body: StrategyCreate, user_id: str = Depends(current_user)):
+async def create_strategy(body: StrategyCreate, user_id: str = Depends(admin_user)):
     if "IStrategy" in body.code or "freqtrade" in body.code:
         class_name     = _extract_class_name(body.code)
         strategy_type  = "freqtrade"
@@ -202,7 +222,7 @@ async def get_strategy(sid: str, user_id: str = Depends(current_user)):
 
 
 @router.put("/strategies/{sid}")
-async def update_strategy(sid: str, body: StrategyCreate, user_id: str = Depends(current_user)):
+async def update_strategy(sid: str, body: StrategyCreate, user_id: str = Depends(admin_user)):
     if "IStrategy" in body.code or "freqtrade" in body.code:
         class_name    = _extract_class_name(body.code)
         strategy_type = "freqtrade"
@@ -248,10 +268,11 @@ async def get_cached_candles(timeframe: str, market: str = "swap"):
 
     # Fast vectorized conversion instead of slow iterrows()
     df_json = df.copy()
+    # 不能用 astype('int64') // 10**9：pandas 3 的时间列可能是毫秒单位，那样会少三位（1576468800 → 1576468）
     if 'timestamp' in df_json.columns:
-        df_json['time'] = df_json['timestamp'].astype('int64') // 10**9
+        df_json['time'] = pd.DatetimeIndex(df_json['timestamp']).as_unit('s').asi8
     else:
-        df_json['time'] = df_json.index.astype('int64') // 10**9
+        df_json['time'] = pd.DatetimeIndex(df_json.index).as_unit('s').asi8
 
     # Handle optional volume
     if 'volume' not in df_json.columns:
@@ -282,12 +303,12 @@ TEMPLATES = [
 
 
 @router.get("/templates")
-async def list_templates():
+async def list_templates(user_id: str = Depends(admin_user)):
     return TEMPLATES
 
 
 @router.get("/templates/{tid}/code")
-async def get_template_code(tid: str):
+async def get_template_code(tid: str, user_id: str = Depends(admin_user)):
     safe = re.sub(r"[^A-Za-z0-9_]", "", tid)
     path = os.path.join(TEMPLATE_DIR, f"{safe}.py")
     if not os.path.exists(path):
@@ -299,7 +320,7 @@ async def get_template_code(tid: str):
 # ── Backtest submission ───────────────────────────────────────────────────────
 
 @router.post("/backtests", status_code=202)
-async def submit_backtest(body: BacktestSubmit, user_id: str = Depends(current_user)):
+async def submit_backtest(body: BacktestSubmit, user_id: str = Depends(admin_user)):
     plan = _get_user_plan(user_id)
 
     # Fetch strategy code
@@ -576,85 +597,4 @@ async def get_quota(user_id: str = Depends(current_user)):
         "backtests_used": used,
         "backtests_limit": limit,
         "next_reset": next_reset,
-    }
-
-
-class WalkForwardRequest(BaseModel):
-    code: str
-    parameters: dict = {}
-    timeframe: str = "4h"
-    segment: str = "year"  # 分段方式，目前只支持按年
-
-    @field_validator("segment")
-    @classmethod
-    def valid_segment(cls, v):
-        if v != "year":
-            raise ValueError("segment 目前只支持 'year'")
-        return v
-
-
-@router.post("/walk-forward")
-async def walk_forward(body: WalkForwardRequest):
-    """
-    Walk-forward 前向验证：按年分段，每段用固定参数独立回测（从初始本金起算），
-    验证参数在样本外（各年份）是否稳健。防过拟合的黄金标准。
-    返回各段净利/回撤/笔数，以及「多少段赚钱」的稳健性判定。
-    """
-    feeder = DataFeeder('okx')
-    df = feeder.get_local_data("BTC/USDT:USDT", body.timeframe)
-    if df.empty:
-        df = feeder.get_local_data("BTC/USDT", body.timeframe)
-    if df.empty:
-        raise HTTPException(400, "无本地K线数据，请先运行数据更新")
-
-    import pandas as pd
-    df = df.copy()
-    ts = pd.to_datetime(df['timestamp'])
-    years = sorted(set(ts.dt.year))
-    initial = float(body.parameters.get("initial_capital", body.parameters.get("init_cash", 27000.0)))
-
-    segments = []
-    for y in years:
-        start = f"{y}-01-01"
-        end = f"{y + 1}-01-01"
-        sub = df[ts < pd.Timestamp(end)].copy()
-        if sub.empty:
-            continue
-        params = dict(body.parameters)
-        params['start_date'] = start  # 该段之前不入场，只统计该段信号
-        res, err = run_dynamic_code(body.code, sub, params, timeframe=body.timeframe)
-        if err:
-            continue  # 单段数据不足/失败跳过，不影响其他段
-        trades = res.get("trades", [])
-        metrics = res.get("metrics", {})
-        net = sum(float(t.get("PnL", 0) or 0) for t in trades)
-        dd = abs(float(metrics.get("max_drawdown_pct", 0) or 0))
-        segments.append({
-            "year": y,
-            "n_trades": len(trades),
-            "net_profit": round(net, 2),
-            "max_drawdown_pct": round(dd, 2),
-            "profitable": net > 0,
-        })
-
-    if not segments:
-        raise HTTPException(400, "分段回测无有效结果")
-
-    win = sum(1 for s in segments if s["profitable"])
-    total = len(segments)
-    win_rate = win / total if total else 0.0
-
-    return {
-        "mode": "walk_forward",
-        "segment": body.segment,
-        "timeframe": body.timeframe,
-        "initial_capital": initial,
-        "segments": segments,
-        "summary": {
-            "total_segments": total,
-            "win_segments": win,
-            "loss_segments": total - win,
-            "win_rate": round(win_rate * 100, 1),
-            "robust": win_rate >= 0.7,
-        },
     }

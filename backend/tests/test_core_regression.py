@@ -4,6 +4,8 @@
     ./backend/venv/Scripts/python.exe -m unittest backend/tests/test_core_regression.py -v
 """
 import os
+
+os.environ.setdefault("CNY_PER_USD", "7.3")  # 测试用固定汇率，不去联网取
 import sys
 import unittest
 
@@ -86,14 +88,14 @@ class TestCoreRegression(unittest.TestCase):
             api_v31.DEV_MODE = old
 
     def _run_template(self, name):
-        # 回测接口已要求登录：测试里用依赖覆盖模拟一个已登录用户
-        main.app.dependency_overrides[api_v31.current_user] = lambda: "test-user"
+        # /api/backtest/dynamic 已收紧为管理员接口：测试里用依赖覆盖模拟管理员
+        main.app.dependency_overrides[api_v31.admin_user] = lambda: "test-admin"
         try:
             r = client.post("/api/backtest/dynamic", json={
                 "code": _template(name), "symbol": "BTC/USDT", "timeframe": "4h", "parameters": {},
             })
         finally:
-            main.app.dependency_overrides.pop(api_v31.current_user, None)
+            main.app.dependency_overrides.pop(api_v31.admin_user, None)
         self.assertEqual(r.status_code, 200, r.text[:300])
         return r.json()
 
@@ -108,25 +110,48 @@ class TestCoreRegression(unittest.TestCase):
                 self.assertEqual(float(raw.get("base_risk_percent")), 5.0)
 
     def test_5_templates_candles_and_optimize_csv(self):
-        r = client.get("/api/templates")
+        # 站长私有策略源码与旧海龟回测：未登录必须拒绝（曾经任何人都能下载源码）
+        for path in ("/api/templates", "/api/templates/TurtleSslDualStrategy/code"):
+            self.assertEqual(client.get(path).status_code, 401, path)
+        # 形态归因是站长自用工具：未登录也必须拒绝
+        self.assertEqual(client.post("/api/pattern-report/analyze", files={"file": ("a.csv", b"x")}).status_code, 401)
+        main.app.dependency_overrides[api_v31.admin_user] = lambda: "test-admin"
+        try:
+            r = client.get("/api/templates")
+        finally:
+            main.app.dependency_overrides.pop(api_v31.admin_user, None)
         self.assertEqual(r.status_code, 200)
         self.assertEqual(len(r.json()), 2)
 
         r = client.get("/api/candles/4h")
         self.assertEqual(r.status_code, 200)
-        self.assertGreater(len(r.json()["candles"]), 10000)
+        candles = r.json()["candles"]
+        self.assertGreater(len(candles), 10000)
+        # 时间必须是秒级 Unix 时间戳，且对齐 4 小时整点（曾因毫秒单位被多除 1000）
+        self.assertEqual(candles[0]["time"], 1576468800)  # 2019-12-16 04:00 UTC
+        self.assertTrue(all(c["time"] % 14400 == 0 for c in candles[:50]))
 
-        r = client.post("/api/optimize", json={
-            "code": SIMPLE_MA, "symbol": "BTC/USDT", "timeframe": "4h",
-            "grid": {"fast": {"start": 10, "stop": 20, "step": 10},
-                     "slow": {"start": 30, "stop": 30, "step": 1}},
-            "method": "grid", "target": "net_profit_pct",
-        })
+        main.app.dependency_overrides[api_v31.admin_user] = lambda: "test-admin"
+        try:
+            r = client.post("/api/optimize", json={
+                "code": SIMPLE_MA, "symbol": "BTC/USDT", "timeframe": "4h",
+                "grid": {"fast": {"start": 10, "stop": 20, "step": 10},
+                         "slow": {"start": 30, "stop": 30, "step": 1}},
+                "method": "grid", "target": "net_profit_pct",
+            })
+        finally:
+            main.app.dependency_overrides.pop(api_v31.admin_user, None)
         self.assertEqual(r.status_code, 200, r.text[:300])
         token = r.json().get("csv_token")
         self.assertTrue(token, "调参结果缺少 csv_token")
 
-        r = client.get(f"/api/optimize/export-csv?token={token}")
+        # 调参结果是站长私有策略的参数和成绩：未登录不能导出（不带 token 时曾直接返回最近一次结果）
+        self.assertEqual(client.get("/api/optimize/export-csv").status_code, 401)
+        main.app.dependency_overrides[api_v31.admin_user] = lambda: "test-admin"
+        try:
+            r = client.get(f"/api/optimize/export-csv?token={token}")
+        finally:
+            main.app.dependency_overrides.pop(api_v31.admin_user, None)
         self.assertEqual(r.status_code, 200)
         self.assertIn("Total P&L", r.text.splitlines()[0])
 

@@ -1,3 +1,4 @@
+import time
 from dotenv import load_dotenv
 import pathlib
 load_dotenv(pathlib.Path(__file__).parent / ".env")
@@ -5,13 +6,12 @@ load_dotenv(pathlib.Path(__file__).parent / ".env")
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator
 from typing import Dict, Any
 from data_feeder import DataFeeder
-from strategy import VectorBTTurtle
 from dynamic_runner import run_dynamic_code
 from fastapi import Depends
-from api_v31 import current_user
+from api_v31 import admin_user, current_user
 from sandbox_runner import SandboxError, run_in_sandbox, prewarm as sandbox_prewarm
 from timeframes import ALLOWED_TIMEFRAMES, check_timeframe
 import usage_limits
@@ -35,8 +35,9 @@ from pattern_report import router as pattern_report_router
 # Dashboard 市场总览 / 链上 / 宏观
 from dashboard_api import router as dashboard_router
 
-# AI 策略生成（Claude）+ 收款占位
+# AI 策略生成（Claude）+ 个人策略存储 + 收款占位
 from ai_strategy import router as ai_router
+from my_strategies import router as my_strategies_router
 from billing_api import router as billing_router
 # 自有账号体系：注册 / 邮箱验证 / 登录会话
 from auth_api import router as auth_router
@@ -50,12 +51,28 @@ async def lifespan(app: FastAPI):
     thread = threading.Thread(target=feeder.preload_cache, kwargs={'symbol': 'BTC/USDT:USDT', 'timeframes': ['1h', '4h', '1d', '15m']})
     thread.daemon = True
     thread.start()
+    # 本进程启动之前建的冻结都属于已退出的旧进程，全部释放（崩溃后马上被拉起时它们还不到 30 分钟）；
+    # 只看启动时刻，不会误放同时在跑的其他进程刚建的冻结
+    try:
+        from ledger import get_ledger, refresh_fx, settle_recorded_unsettled
+        if not os.environ.get("CNY_PER_USD", "").strip():
+            refresh_fx()  # 开张前先取到当天汇率，之后到期在后台刷新
+        settled = settle_recorded_unsettled(get_ledger())  # 先补扣上次结算失败的，再放掉剩下的
+        if settled:
+            print(f"[System] Settled {settled} previously unsettled AI calls on startup.")
+        released = get_ledger().release_stale_holds(before_ts=_PROCESS_START_TS)
+        if released:
+            print(f"[System] Released {released} stale ledger holds on startup.")
+    except Exception as e:
+        print(f"[System] Stale hold cleanup skipped: {e}")
     # 预热一个回测沙箱子进程（冷启动 import vectorbt 要 10~40 秒）
     if os.environ.get("SANDBOX_PREWARM", "1") == "1":
         threading.Thread(target=sandbox_prewarm, daemon=True).start()
     yield
     # Shutdown
     print("[System] Shutting down...")
+
+_PROCESS_START_TS = time.time()
 
 app = FastAPI(title="BTC Station API", lifespan=lifespan)
 
@@ -84,6 +101,7 @@ app.include_router(pattern_report_router, prefix="/api")
 app.include_router(dashboard_router, prefix="/api")
 
 app.include_router(ai_router, prefix="/api")
+app.include_router(my_strategies_router, prefix="/api")
 app.include_router(billing_router, prefix="/api")
 app.include_router(auth_router, prefix="/api")
 
@@ -365,7 +383,7 @@ def read_root():
     return {"status": "ok", "message": "BTC Quant Platform Backend is running."}
 
 @app.post("/api/optimize")
-def run_optimization(request: OptimizeRequest):
+def run_optimization(request: OptimizeRequest, user_id: str = Depends(admin_user)):
     """
     四种优化算法：grid（网格）/ random（随机）/ annealing（模拟退火）/ pso（粒子群）
 
@@ -396,7 +414,7 @@ def run_optimization(request: OptimizeRequest):
 
 
 @app.post("/api/optimize/stream")
-async def run_optimization_stream(request: OptimizeRequest):
+async def run_optimization_stream(request: OptimizeRequest, user_id: str = Depends(admin_user)):
     """
     SSE 流式版优化。每跑完一次回测推送一条 data 行,完成时推送 done 事件。
     前端用 fetch + ReadableStream 读取(因为 EventSource 只支持 GET)。
@@ -447,7 +465,7 @@ async def run_optimization_stream(request: OptimizeRequest):
 
 
 @app.get("/api/optimize/export-csv")
-def export_optimization_csv(token: str = ""):
+def export_optimization_csv(token: str = "", user_id: str = Depends(admin_user)):
     """
     导出调参结果为 TradingView Assistant 兼容 CSV。
     格式：固定指标列 + _setTime_ + _parseTime_ + _duration_ + comment + __参数名 列
@@ -821,54 +839,109 @@ def _lru_set(cache: dict, key: str, value, limit: int = 50):
     if len(cache) > limit:
         cache.pop(next(iter(cache)), None)
 
+class AiBacktestRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    params: dict
+    timeframe: str = "4h"
+
+    @field_validator("timeframe")
+    @classmethod
+    def _tf(cls, v: str) -> str:
+        if v not in ALLOWED_TIMEFRAMES:
+            raise ValueError("只允许 15m / 1h / 4h / 1d")
+        return v
+
+
+def _execute_backtest_code(
+    user_id: str,
+    code: str,
+    symbol: str,
+    timeframe: str,
+    parameters: dict,
+):
+    usage_limits.consume(user_id, "backtest")
+    symbol_swap = symbol.replace('BTC/USDT', 'BTC/USDT:USDT')
+    params_with_tf = {**(parameters or {}), "_timeframe": timeframe}
+    try:
+        portfolio_data = run_in_sandbox(code, symbol_swap, timeframe, params_with_tf)
+    except SandboxError as e:
+        raise HTTPException(status_code=e.status, detail=str(e))
+
+    import uuid as _uuid
+    from csv_converter import vectorbt_to_tv_csv
+    from xlsx_exporter import vectorbt_to_xlsx
+
+    csv_token = ""
+    xlsx_token = ""
+
+    try:
+        csv_text = vectorbt_to_tv_csv(portfolio_data, parameters or {}, portfolio_data["metrics"]["initial_capital"])
+        csv_token = _uuid.uuid4().hex
+        _lru_set(_dynamic_csv_cache, csv_token, csv_text)
+    except Exception:
+        pass
+
+    try:
+        strategy_name = (parameters or {}).get("_strategy_name", "自定义策略")
+        xlsx_bytes = vectorbt_to_xlsx(portfolio_data, strategy_name=strategy_name, timeframe=timeframe)
+        xlsx_token = _uuid.uuid4().hex
+        _lru_set(_dynamic_xlsx_cache, xlsx_token, xlsx_bytes)
+    except Exception:
+        pass
+
+    return {
+        "symbol": symbol,
+        "timeframe": timeframe,
+        "parameters": parameters,
+        "metrics": portfolio_data["metrics"],
+        "trades": portfolio_data["trades"],
+        "indicators": portfolio_data.get("indicators", {}),
+        "equity": portfolio_data.get("equity", []),
+        "balance": portfolio_data.get("balance", []),
+        "csv_token": csv_token,
+        "xlsx_token": xlsx_token,
+    }
+
+
+@app.post("/api/ai/backtest")
+def run_ai_template_backtest(request: AiBacktestRequest, user_id: str = Depends(current_user)):
+    """客户回测唯一入口：只接收通用模板参数并严格校验，由服务端渲染代码后在沙箱执行，绝不接收客户传入的 Python 代码。"""
+    from strategy_template import TemplateViolation, render_code, validate_slots
+
+    try:
+        slots = validate_slots(request.params)
+    except TemplateViolation as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    code = render_code(slots)
+    try:
+        return _execute_backtest_code(
+            user_id=user_id,
+            code=code,
+            symbol="BTC/USDT",
+            timeframe=request.timeframe,
+            parameters={"_strategy_name": "AI 通用策略"},
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @app.post("/api/backtest/dynamic")
-def run_dynamic_strategy(request: StrategyRequest, user_id: str = Depends(current_user)):
+def run_dynamic_strategy(request: StrategyRequest, user_id: str = Depends(admin_user)):
     """
-    需要登录；每人每日有次数上限。用户代码在独立子进程沙箱里执行（sandbox_runner.py）。
+    仅管理员可用；用户自定义代码在独立子进程沙箱里执行（sandbox_runner.py）。
     """
     try:
-        usage_limits.consume(user_id, "backtest")
-        symbol_swap = request.symbol.replace('BTC/USDT', 'BTC/USDT:USDT')
-        params_with_tf = {**(request.parameters or {}), "_timeframe": request.timeframe}
-        try:
-            portfolio_data = run_in_sandbox(request.code, symbol_swap, request.timeframe, params_with_tf)
-        except SandboxError as e:
-            raise HTTPException(status_code=e.status, detail=str(e))
-
-        import uuid as _uuid
-        from csv_converter import vectorbt_to_tv_csv
-        from xlsx_exporter import vectorbt_to_xlsx
-
-        csv_token = ""
-        xlsx_token = ""
-
-        try:
-            csv_text = vectorbt_to_tv_csv(portfolio_data, request.parameters or {}, portfolio_data["metrics"]["initial_capital"])
-            csv_token = _uuid.uuid4().hex
-            _lru_set(_dynamic_csv_cache, csv_token, csv_text)
-        except Exception:
-            pass
-
-        try:
-            strategy_name = (request.parameters or {}).get("_strategy_name", "自定义策略")
-            xlsx_bytes = vectorbt_to_xlsx(portfolio_data, strategy_name=strategy_name, timeframe=request.timeframe)
-            xlsx_token = _uuid.uuid4().hex
-            _lru_set(_dynamic_xlsx_cache, xlsx_token, xlsx_bytes)
-        except Exception:
-            pass
-
-        return {
-            "symbol": request.symbol,
-            "timeframe": request.timeframe,
-            "parameters": request.parameters,
-            "metrics": portfolio_data["metrics"],
-            "trades": portfolio_data["trades"],
-            "indicators": portfolio_data.get("indicators", {}),
-            "equity": portfolio_data.get("equity", []),
-            "balance": portfolio_data.get("balance", []),
-            "csv_token": csv_token,
-            "xlsx_token": xlsx_token,
-        }
+        return _execute_backtest_code(
+            user_id=user_id,
+            code=request.code,
+            symbol=request.symbol,
+            timeframe=request.timeframe,
+            parameters=request.parameters or {},
+        )
     except HTTPException:
         raise
     except Exception as e:
@@ -933,35 +1006,6 @@ def get_k_lines(symbol: str = 'BTC/USDT', timeframe: str = '1h', limit: int = 10
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
-@app.get("/api/backtest")
-def run_strategy(symbol: str = 'BTC/USDT', timeframe: str = '1h', s1_period: int = 55, s2_period: int = 144):
-    """
-    Endpoint to run VectorBT backtest on local data.
-    """
-    try:
-        df = feeder.get_local_data(symbol, timeframe)
-        if df.empty:
-            raise HTTPException(status_code=404, detail="Data not found in local cache. Call /api/data first.")
-            
-        turtle_engine = VectorBTTurtle(df)
-        results = turtle_engine.run_backtest(s1_period=s1_period, s2_period=s2_period)
-        
-        return {
-            "symbol": symbol,
-            "timeframe": timeframe,
-            "parameters": {"s1_period": s1_period, "s2_period": s2_period},
-            "metrics": {
-                "total_return_pct": results["Total Return [%]"],
-                "win_rate_pct": results["Win Rate [%]"],
-                "max_drawdown_pct": results["Max Drawdown [%]"],
-                "total_trades": int(results["Total Trades"])
-            },
-            "trades": results.get("trades", [])
-        }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
 # ── FTMO 合规扫描 ─────────────────────────────────────────────────────────────
 from ftmo_scanner import scan_ftmo_compliance, FTMO_SWING_DEFAULTS
 
@@ -983,7 +1027,7 @@ class FtmoScanRequest(BaseModel):
 
 
 @app.post("/api/backtest/ftmo_scan")
-def run_ftmo_scan(request: FtmoScanRequest, user_id: str = Depends(current_user)):
+def run_ftmo_scan(request: FtmoScanRequest, user_id: str = Depends(admin_user)):
     """
     跑一次回测，然后对 equity + trades 做 FTMO Swing 合规扫描。
     返回 4 大核心指标：每日亏损、总亏损、滚动起点、连亏 + 蒙特卡洛通过率。

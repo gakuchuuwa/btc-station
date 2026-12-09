@@ -295,8 +295,9 @@ def logout_all(request: Request, response: Response):
 def me(request: Request):
     uid = resolve_user_id(request, request.headers.get("authorization"))
     u = get_store().get_user_by_id(uid)
+    from api_v31 import is_admin_user
     return {"id": u["id"], "email": u["email"], "email_verified": bool(u.get("email_verified_at")),
-            "created_at": u.get("created_at")}
+            "created_at": u.get("created_at"), "is_admin": is_admin_user(uid)}
 
 
 @router.post("/auth/change-password")

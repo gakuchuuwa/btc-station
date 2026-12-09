@@ -9,7 +9,9 @@ import re
 from typing import List, Dict, Any, Optional
 
 import pandas as pd
-from fastapi import APIRouter, UploadFile, File, HTTPException
+from fastapi import APIRouter, Depends, UploadFile, File, HTTPException
+
+from api_v31 import admin_user
 
 router = APIRouter()
 
@@ -250,7 +252,7 @@ def _extract_pattern(sig: Any, direction: str = "") -> Optional[str]:
 
 
 @router.post("/pattern-report/analyze")
-async def analyze_pattern_report(file: UploadFile = File(...)) -> Dict[str, Any]:
+async def analyze_pattern_report(file: UploadFile = File(...), user_id: str = Depends(admin_user)) -> Dict[str, Any]:
     raw = await file.read()
     if not raw:
         raise HTTPException(status_code=400, detail="文件为空")

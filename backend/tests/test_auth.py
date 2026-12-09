@@ -4,6 +4,8 @@
 """
 import json
 import os
+
+os.environ.setdefault("CNY_PER_USD", "7.3")  # 测试用固定汇率，不去联网取
 import shutil
 import sys
 import tempfile
@@ -114,6 +116,7 @@ class AuthTest(unittest.TestCase):
         me = self.c.get("/api/auth/me")
         self.assertEqual(me.status_code, 200)
         self.assertEqual(me.json()["id"], u["id"])
+        self.assertIs(me.json().get("is_admin"), False)
         # 受保护的业务接口（current_user）
         self.assertEqual(self.c.get("/api/billing/balance").status_code, 200)
         # 注销
@@ -197,6 +200,20 @@ class AuthTest(unittest.TestCase):
         self.assertEqual(self.c.get("/api/auth/me").status_code, 200, "修改密码后当前浏览器换发新会话")
         r = self.c.post("/api/auth/login", json={"email": "hank@example.com", "password": "brand-new-pass-1"})
         self.assertEqual(r.status_code, 200)
+
+    def test_me_is_admin_flag(self):
+        self._signup_verify("adminflag@example.com")
+        self._login("adminflag@example.com")
+        self.assertIs(self.c.get("/api/auth/me").json()["is_admin"], False)
+        old = os.environ.get("ADMIN_EMAILS")
+        os.environ["ADMIN_EMAILS"] = "adminflag@example.com, other@x.com"
+        try:
+            self.assertIs(self.c.get("/api/auth/me").json()["is_admin"], True)
+        finally:
+            if old is None:
+                os.environ.pop("ADMIN_EMAILS", None)
+            else:
+                os.environ["ADMIN_EMAILS"] = old
 
     def test_dev_guard_seeded_user(self):
         api_v31.DEV_MODE = True
