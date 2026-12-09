@@ -8,6 +8,21 @@
 
 ---
 
+## 项目是做什么的（设计和改代码前先对照）
+
+BTC Station（quant-lab.org）是一个**收费的比特币量化网站**：让客户**自己用 AI 写策略、回测、调整参数**，我们赚取 AI 用量的中间差价。
+
+- **赚钱方式：** 功能全部开放，不收月费；只按 AI 用量收费，上游 API 成本 × 2（`AI_MARKUP_BPS=20000`），全站人民币计价（美元兑人民币汇率每天自动取市场价并上浮 `FX_MARKUP_PCT`%（默认 3%，作为手续费含在汇率里），`CNY_PER_USD` 填数字则固定），预付余额，单次充值最低 70 元（`MIN_TOPUP_CNY`）；**新用户不送免费额度**。客户可自选 Claude Opus 5.5 / Sonnet 5.5 / Haiku 5.5，按所选模型的实际用量扣费。回测、保存、下载免费但有每日次数上限。
+- **招牌是 Claude：** 我们用的是 Anthropic 的 Claude，这是和别家（用其他便宜模型、靠积分套路收费）最大的区别。页面上要明确写出“由 Claude 驱动”并写出所用模型的真实名称；**不用积分**，每次扣费直接用人民币写清楚“本次 ¥x.xx”，价格透明。不得把实际使用的模型说成别的型号，也不得暗示与 Anthropic 有合作或官方授权。
+- **设计最高要求：画面高级，操作简单。** 客户不用懂代码、不用看说明书，说一句话就能出结果；页面不堆功能、不堆指标，每加一个按钮都要问“客户少了它会不会用不下去”。
+- 核心流程只有一条：登录 → 看 K 线 → 用中文对 AI 说想法 → AI 生成策略 → 回测出指标和买卖点 → 继续对话调整参数 → 保存 / 下载。
+- **每个客户写的是自己的策略。** 账户之间互不相通，A 客户看不到 B 客户的策略和对话。
+- **站长自己的实盘策略（海龟 SSL / P1～P7 形态 / Pine 文件等）绝不能出现在客户能接触到的任何地方**：AI 提示词、AI 模板、返回给前端的代码都不行。
+- 页面只放客户完成上面流程需要的东西，站长自用的分析工具（形态归因、调参面板等）不放进客户页面。
+- AI 只帮客户把想法变成可回测的策略并解释结果，不给买卖建议、不承诺收益。
+
+---
+
 ## 唯一运行模式（每次改代码前必须确认）
 
 本项目有且只有一种正确的运行方式：
@@ -100,7 +115,7 @@ diff = pf.value().iloc[-1] - (init_cash + realized)
 # diff 应该 < 当前持仓浮盈（通常几百美元）；> 1000 美元就是 VBT 砍单了
 ```
 
-**新写"按风险百分比固定算 BTC 数量"的策略时，VBT 调用必须按上面这套写。** 详见 `README.md` 防坑指南第 13 条。
+**新写"按风险百分比固定算 BTC 数量"的策略时，VBT 调用必须按上面这套写。**
 
 ---
 
@@ -124,9 +139,9 @@ diff = pf.value().iloc[-1] - (init_cash + realized)
 
 ### AI 策略生成（第一期）
 
-- `POST /api/ai/strategy-chat`：Claude 只输出 `strategies/Pattern4HTemplate.py` 的参数 JSON（schema 见 `strategy_template.py`），校验 → 渲染代码 → 沙箱回测，失败自动修复最多 2 次。
+- `POST /api/ai/strategy-chat`：Claude 只输出通用模板 `strategies/GenericTemplate.py` 的参数 JSON（均线交叉 / 通道突破 / RSI / 布林带，仓位按当前权益的风险% 计算）（schema 见 `strategy_template.py`），校验 → 渲染代码 → 沙箱回测，失败自动修复最多 2 次。
 - `POST /api/ai/report`：回测报告中文解读。
-- 计费：`ledger.py` 预付按量（真实 token × 固定加价），表结构见 `migrations/20261208_ai_ledger.sql`。
+- 计费：`ledger.py` 预付按量，人民币计价（真实 token × 上游美元价 × `CNY_PER_USD` × 加价），SQLite 存在 `backend/auth_data/ledger_cny.sqlite3`；充值订单见 `billing_orders.py`，站长用 `ledger_admin.py orders / confirm / reject` 人工确认入账。
 
 ### ⚠️ 回测与调参铁律（必守）
 
@@ -157,7 +172,7 @@ diff = pf.value().iloc[-1] - (init_cash + realized)
 | `btc-station/app/strategy/page.tsx` | 策略编辑器页 |
 | `btc-station/lib/freqtrade-api.ts` | 后端 API 工具函数 |
 
-完整文档：`README.md`（防坑指南在文档末尾）
+项目概况与运行方式：`README.md`
 
 ---
 
@@ -212,9 +227,9 @@ Stop-Process -Id $pid -Force
 
 ### 后端排查顺序
 
-1. `curl -s -o /dev/null -w "%{http_code}\n" https://api.quant-lab.org/api/templates` —— 200 正常；502 是本机后端没起
+1. `curl -s -o /dev/null -w "%{http_code}\n" https://api.quant-lab.org/api/ftmo/defaults` —— 200 正常；502 是本机后端没起
 2. 502 先看 `logs/daemon.log` 和 `logs/backend.err.log`
-3. 分层判断：本机 `http://127.0.0.1:8000/api/templates` 通但公网 502 → `cloudflared` 挂了；两边都不通 → 后端挂了
+3. 分层判断：本机 `http://127.0.0.1:8000/api/ftmo/defaults` 通但公网 502 → `cloudflared` 挂了；两边都不通 → 后端挂了
 4. 隧道本身有问题时：`cloudflared tunnel info btc-backend` 看 CONNECTIONS 是否为空
 
 ---

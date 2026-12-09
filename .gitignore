@@ -46,3 +46,6 @@ claudedocs/
 # 自有账号体系：本机账号库与每用户项目目录（含用户数据，不进 git）
 backend/auth_data/
 backend/user_projects/
+
+# Stitch 设计稿中间资产（不进公开仓库）
+.stitch/
