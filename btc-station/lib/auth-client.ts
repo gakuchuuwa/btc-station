@@ -4,7 +4,13 @@
  */
 const BASE = '/py-api/api/auth'
 
-export interface AuthUser { id: string; email: string; email_verified?: boolean; created_at?: number | null }
+export interface AuthUser {
+  id: string
+  email: string
+  email_verified?: boolean
+  created_at?: number | null
+  is_admin?: boolean
+}
 
 async function post(path: string, body?: unknown) {
   const r = await fetch(`${BASE}${path}`, {

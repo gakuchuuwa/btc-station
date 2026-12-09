@@ -1,5 +1,6 @@
 import type { Metadata } from 'next'
 import Header from '@/components/Header'
+import AdminOnly from '@/components/AdminOnly'
 
 export const metadata: Metadata = {
   title: '形态归因报告 | BTC Station',
@@ -10,7 +11,7 @@ export default function PatternReportLayout({ children }: { children: React.Reac
   return (
     <>
       <Header />
-      <main>{children}</main>
+      <main><AdminOnly>{children}</AdminOnly></main>
     </>
   )
 }

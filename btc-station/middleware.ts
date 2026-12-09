@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 
-const PROTECTED_ROUTES = ['/account', '/strategies', '/backtest']
+// 站长工具页也要求先登录；是否管理员由页面里的 AdminOnly 再校验
+const PROTECTED_ROUTES = ['/account', '/strategies', '/strategy', '/chart', '/report', '/pattern-report']
 // 与后端 AUTH_COOKIE_NAME 保持一致（默认 ql_session）
 const SESSION_COOKIE = process.env.NEXT_PUBLIC_AUTH_COOKIE_NAME || 'ql_session'
 

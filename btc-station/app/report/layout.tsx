@@ -1,5 +1,6 @@
 import type { Metadata } from 'next'
 import Header from '@/components/Header'
+import AdminOnly from '@/components/AdminOnly'
 
 export const metadata: Metadata = {
   title: '参数优化与稳健性 | BTC Station',
@@ -10,7 +11,7 @@ export default function ReportLayout({ children }: { children: React.ReactNode }
   return (
     <>
       <Header />
-      <main>{children}</main>
+      <main><AdminOnly>{children}</AdminOnly></main>
     </>
   )
 }

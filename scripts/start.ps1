@@ -65,7 +65,7 @@ if (Test-PortListening 3000) {
 
 # ---------- 等待就绪 ----------
 Write-Host ''
-Wait-Http 'http://127.0.0.1:8000/api/templates' 60 '后端' | Out-Null
+Wait-Http 'http://127.0.0.1:8000/api/ftmo/defaults' 60 '后端' | Out-Null
 Wait-Http 'http://localhost:3000' 90 '前端' | Out-Null
 
 # ---------- 打开浏览器 ----------

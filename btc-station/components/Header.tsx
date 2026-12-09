@@ -6,10 +6,16 @@ import { usePathname, useRouter } from 'next/navigation'
 import { getMe, logout, type AuthUser } from '@/lib/auth-client'
 import { formatUsd, formatPercent } from '@/lib/format'
 
+// 只放客户用得到的入口；站长自用工具（策略研发 / 参数优化 / 形态归因）不放进客户导航，直接输网址进入
 const NAV = [
-  { label: '市场前瞻', href: '/' },
+  { label: '工作台', href: '/' },
+  { label: '我的策略', href: '/strategies/my' },
+  { label: '市场前瞻', href: '/market' },
+]
+
+const ADMIN_LINKS = [
   { label: '策略研发', href: '/strategy' },
-  { label: '蒙特卡洛', href: '/monte-carlo' },
+  { label: 'K 线调参', href: '/chart' },
   { label: '参数优化', href: '/report' },
   { label: '形态归因', href: '/pattern-report' },
 ]
@@ -161,7 +167,18 @@ export default function Header() {
                     <div style={{ fontSize: 11, color: 'var(--text-mute)', marginTop: 2 }}>{user.email}</div>
                   </div>
                   <Link href="/account" onClick={() => setShowMenu(false)} style={menuItemStyle}>账户设置</Link>
-                  <Link href="/strategies" onClick={() => setShowMenu(false)} style={menuItemStyle}>我的策略</Link>
+                  <Link href="/strategies/my" onClick={() => setShowMenu(false)} style={menuItemStyle}>我的策略</Link>
+                  {user.is_admin && (
+                    <>
+                      <div style={{ height: 1, background: 'var(--border)', margin: '4px 0' }} />
+                      <div style={{ padding: '6px 14px 2px', fontSize: 11, color: 'var(--text-mute)' }}>站长工具</div>
+                      {ADMIN_LINKS.map(l => (
+                        <Link key={l.href} href={l.href} onClick={() => setShowMenu(false)} style={menuItemStyle}>
+                          {l.label}
+                        </Link>
+                      ))}
+                    </>
+                  )}
                   <div style={{ height: 1, background: 'var(--border)', margin: '4px 0' }} />
                   <button onClick={handleSignOut} style={{ ...menuItemStyle, width: '100%', textAlign: 'left', color: 'var(--down)' }}>
                     退出登录

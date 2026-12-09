@@ -8,8 +8,8 @@ const spaceGrotesk = Space_Grotesk({ subsets: ['latin'], variable: '--font-space
 const jetbrainsMono = JetBrains_Mono({ subsets: ['latin'], variable: '--font-mono' })
 
 export const metadata: Metadata = {
-  title: 'BTC Station — 开源比特币量化回测工具',
-  description: '免费的比特币量化回测与策略分析开发者工具。基于 VectorBT 的云端策略回测、参数网格优化、蒙特卡洛压力测试。由独立开发者构建，不提供投资建议。',
+  title: 'BTC Station — 用 Claude 写比特币量化策略',
+  description: '用中文对 Claude 说出你的交易想法，自动生成策略，并在 2019 年至今的 BTC 历史 K 线上回测。不收月费，按 AI 实际用量以人民币计费。仅供量化研究，不提供投资建议。',
 }
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {

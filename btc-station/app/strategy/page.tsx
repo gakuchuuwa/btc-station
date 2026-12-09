@@ -904,7 +904,7 @@ export default function StrategyPage() {
             
             {/* 专属福利提示 */}
             <div style={{ marginTop: 8, fontSize: 11, color: '#787b86', textAlign: 'center', lineHeight: 1.4 }}>
-              💡 算力免费，推荐使用 <a href="https://www.okx.com/join/1887308" target="_blank" rel="noopener noreferrer" style={{ color: 'var(--up)', textDecoration: 'underline' }}>OKX专属通道</a> 交易以支持开发者，享 20% 手续费减免。
+              推荐使用 <a href="https://www.okx.com/join/1887308" target="_blank" rel="noopener noreferrer" style={{ color: 'var(--up)', textDecoration: 'underline' }}>OKX专属通道</a> 交易，享 20% 手续费减免。
             </div>
           </div>
         </div>

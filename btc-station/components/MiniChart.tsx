@@ -7,7 +7,7 @@ export interface StrategyLine { label: string; color: string; points: { time: nu
 
 const isValidNum = (v: unknown) => typeof v === 'number' && Number.isFinite(v)
 
-export default function MiniChart({ candles, markers, strategyLines, height }: { candles: Candle[], markers?: ChartMarker[], strategyLines?: StrategyLine[], height?: number }) {
+export default function MiniChart({ candles, markers, strategyLines, height, focusTime, showAttribution, backgroundColor }: { candles: Candle[], markers?: ChartMarker[], strategyLines?: StrategyLine[], height?: number, focusTime?: { time: number; seq: number } | null, showAttribution?: boolean, backgroundColor?: string }) {
   const containerRef = useRef<HTMLDivElement>(null)
   const chartInstanceRef = useRef<IChartApi | null>(null)
   const candleSeriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null)
@@ -32,7 +32,7 @@ export default function MiniChart({ candles, markers, strategyLines, height }: {
     const initHeight = height ?? (container.clientHeight || container.getBoundingClientRect().height || 400)
 
     const chart = createChart(container, {
-      layout: { background: { color: '#131722' }, textColor: '#787b86', fontFamily: "'JetBrains Mono', monospace", fontSize: 11, attributionLogo: false },
+      layout: { background: { color: backgroundColor ?? '#131722' }, textColor: '#787b86', fontFamily: "'JetBrains Mono', monospace", fontSize: 11, attributionLogo: Boolean(showAttribution) },
       grid: { vertLines: { color: 'rgba(255,255,255,0.03)' }, horzLines: { color: 'rgba(255,255,255,0.03)' } },
       rightPriceScale: { borderColor: '#363a45' },
       timeScale: { borderColor: '#363a45', timeVisible: true, rightOffset: 5, barSpacing: 8, minBarSpacing: 0.2 },
@@ -176,6 +176,34 @@ export default function MiniChart({ candles, markers, strategyLines, height }: {
       .sort((a, b) => (a.time as number) - (b.time as number))
     try { markerPluginRef.current.setMarkers(lwtMarkers) } catch (e) { console.error('[MiniChart] Marker加载错误:', e) }
   }, [markers, candles])
+
+  // 3d. 【独立】点击交易明细定位到对应 K 线位置
+  useEffect(() => {
+    if (!focusTime || !chartInstanceRef.current || !candles || candles.length === 0) return
+    const targetSec = focusTime.time > 1e12 ? Math.floor(focusTime.time / 1000) : focusTime.time
+    const times = candles
+      .map(c => (c.time > 1e12 ? Math.floor(c.time / 1000) : c.time))
+      .sort((a, b) => a - b)
+    if (times.length === 0) return
+    // 二分查找最接近的 K 线索引
+    let lo = 0, hi = times.length - 1, best = 0
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1
+      if (Math.abs(times[mid] - targetSec) < Math.abs(times[best] - targetSec)) best = mid
+      if (times[mid] < targetSec) lo = mid + 1
+      else hi = mid - 1
+    }
+    const fromIdx = Math.max(0, best - 45)
+    const toIdx = Math.min(times.length - 1, best + 45)
+    if (times[fromIdx] < times[toIdx]) {
+      try {
+        chartInstanceRef.current.timeScale().setVisibleRange({
+          from: times[fromIdx] as Time,
+          to: times[toIdx] as Time,
+        })
+      } catch { /* 范围不可用时静默忽略 */ }
+    }
+  }, [focusTime, candles])
 
   // 全局点击关闭右键菜单
   useEffect(() => {

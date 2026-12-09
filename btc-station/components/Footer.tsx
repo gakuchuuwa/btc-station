@@ -20,10 +20,10 @@ export default function Footer() {
           <div className="foot-col">
             <div className="section-label">产品</div>
             <ul>
-              <li><Link href="/">行情</Link></li>
-              <li><Link href="/chart">图表</Link></li>
-              <li><Link href="/strategy">策略</Link></li>
-              <li><Link href="/report">报告</Link></li>
+              <li><Link href="/">AI 策略工作台</Link></li>
+              <li><Link href="/strategies/my">我的策略</Link></li>
+              <li><Link href="/market">市场前瞻</Link></li>
+              <li><Link href="/monte-carlo">蒙特卡洛</Link></li>
             </ul>
           </div>
           <div className="foot-col">

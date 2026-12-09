@@ -1,31 +1,50 @@
 'use client'
 
 import { useEffect, useState } from 'react'
+import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { getMe, changePassword, logoutAll, notifyAuthChanged, PASSWORD_MIN, type AuthUser } from '@/lib/auth-client'
 
-type Tab = 'profile' | 'preferences' | 'security'
-
-const TF_OPTIONS = ['15m', '1h', '4h', '1d']
-const TF_LABELS: Record<string, string> = {
-  '15m': '15 分钟', '1h': '1 小时', '4h': '4 小时', '1d': '日线',
-}
+type Tab = 'profile' | 'security'
 
 export default function AccountPage() {
   const [tab, setTab] = useState<Tab>('profile')
   const [user, setUser] = useState<AuthUser | null>(null)
+  const [balanceMicro, setBalanceMicro] = useState<number | null>(null)
 
-  useEffect(() => { getMe().then(setUser) }, [])
+  useEffect(() => {
+    getMe().then(u => {
+      setUser(u)
+      if (u) {
+        fetch('/py-api/api/billing/balance', { credentials: 'same-origin', cache: 'no-store' })
+          .then(r => (r.ok ? r.json() : null))
+          .then(d => { if (d && typeof d.available_micro_cny === 'number') setBalanceMicro(d.available_micro_cny) })
+          .catch(() => {})
+      }
+    })
+  }, [])
 
   return (
     <div style={{ maxWidth: 640, margin: '0 auto', paddingTop: 8 }}>
-      <h1 style={{ fontSize: 20, fontWeight: 700, marginBottom: 24 }}>账户设置</h1>
+      <h1 style={{ fontSize: 20, fontWeight: 700, marginBottom: 16 }}>账户设置</h1>
+
+      {/* 账户余额与充值入口 */}
+      <div className="card card-body" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 20, gap: 12 }}>
+        <div>
+          <div style={{ fontSize: 12, color: 'var(--text-mute)', marginBottom: 4 }}>可用余额</div>
+          <div style={{ fontSize: 22, fontWeight: 700, fontFamily: 'var(--font-mono), monospace', color: 'var(--up)' }}>
+            {balanceMicro != null ? `¥${(balanceMicro / 1_000_000).toFixed(2)}` : '—'}
+          </div>
+        </div>
+        <Link href="/account/topup" className="btn btn-primary" style={{ height: 36, display: 'inline-flex', alignItems: 'center', textDecoration: 'none', padding: '0 16px' }}>
+          充值
+        </Link>
+      </div>
 
       {/* Tab 切换 */}
       <div style={{ display: 'flex', gap: 2, marginBottom: 24, borderBottom: '1px solid var(--border)', paddingBottom: 0 }}>
         {([
           { key: 'profile', label: '个人资料' },
-          { key: 'preferences', label: '偏好设置' },
           { key: 'security', label: '安全' },
         ] as { key: Tab; label: string }[]).map(({ key, label }) => (
           <button key={key} onClick={() => setTab(key)} style={{
@@ -39,7 +58,6 @@ export default function AccountPage() {
       </div>
 
       {tab === 'profile' && <ProfileTab user={user} />}
-      {tab === 'preferences' && <PreferencesTab />}
       {tab === 'security' && <SecurityTab user={user} />}
     </div>
   )
@@ -58,96 +76,6 @@ function ProfileTab({ user }: { user: AuthUser | null }) {
         <input value={user?.created_at ? new Date(user.created_at * 1000).toLocaleDateString('zh-CN') : ''} readOnly
           style={{ ...inputStyle, opacity: 0.6, cursor: 'not-allowed' }} />
       </div>
-      <div>
-        <label style={labelStyle}>订阅计划</label>
-        <span className="chip chip-neutral">免费版</span>
-      </div>
-    </div>
-  )
-}
-
-function PreferencesTab() {
-  const [defaultTf, setDefaultTf] = useState('1h')
-  const [ma, setMa] = useState(true)
-  const [rsi, setRsi] = useState(false)
-  const [macd, setMacd] = useState(false)
-  const [saving, setSaving] = useState(false)
-  const [saved, setSaved] = useState(false)
-
-  useEffect(() => {
-    // 从 localStorage 读取偏好
-    try {
-      const stored = JSON.parse(localStorage.getItem('btc_prefs') ?? '{}')
-      if (stored.default_timeframe) setDefaultTf(stored.default_timeframe)
-      if (stored.indicators) {
-        setMa(stored.indicators.ma?.enabled ?? true)
-        setRsi(stored.indicators.rsi?.enabled ?? false)
-        setMacd(stored.indicators.macd?.enabled ?? false)
-      }
-    } catch {/* ignore */}
-  }, [])
-
-  async function handleSave(e: React.FormEvent) {
-    e.preventDefault()
-    setSaving(true)
-    const prefs = {
-      default_timeframe: defaultTf,
-      indicators: {
-        ma: { enabled: ma, periods: [20, 50] },
-        rsi: { enabled: rsi, period: 14 },
-        macd: { enabled: macd },
-      },
-      theme: 'dark',
-    }
-    localStorage.setItem('btc_prefs', JSON.stringify(prefs))
-    // 尝试同步到服务端（需要登录）
-    try {
-      await fetch('/api/preferences', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ preferences: prefs }),
-      })
-    } catch {/* 未登录时忽略 */}
-    setSaving(false); setSaved(true)
-    setTimeout(() => setSaved(false), 2000)
-  }
-
-  return (
-    <div className="card card-body">
-      <form onSubmit={handleSave} style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
-        <div>
-          <label style={labelStyle}>默认时间周期</label>
-          <select value={defaultTf} onChange={e => setDefaultTf(e.target.value)}
-            style={{ ...inputStyle, width: 'auto', paddingRight: 32, cursor: 'pointer' }}>
-            {TF_OPTIONS.map(tf => (
-              <option key={tf} value={tf}>{TF_LABELS[tf]}</option>
-            ))}
-          </select>
-        </div>
-        <div>
-          <label style={labelStyle}>默认启用的指标</label>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 8 }}>
-            {[
-              { key: 'ma', label: 'MA（20、50 均线）', value: ma, set: setMa },
-              { key: 'rsi', label: 'RSI（14）', value: rsi, set: setRsi },
-              { key: 'macd', label: 'MACD（12, 26, 9）', value: macd, set: setMacd },
-            ].map(({ key, label, value, set }) => (
-              <label key={key} style={{ display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer', fontSize: 13 }}>
-                <input type="checkbox" checked={value} onChange={e => set(e.target.checked)}
-                  style={{ accentColor: 'var(--accent)', width: 14, height: 14 }} />
-                {label}
-              </label>
-            ))}
-          </div>
-        </div>
-        <div>
-          <label style={labelStyle}>主题</label>
-          <span style={{ fontSize: 13, color: 'var(--text-mute)' }}>深色（Light 模式将在后续版本推出）</span>
-        </div>
-        <button type="submit" disabled={saving} className="btn btn-primary" style={{ alignSelf: 'flex-start', height: 34, fontSize: 13 }}>
-          {saved ? '已保存 ✓' : saving ? '保存中...' : '保存偏好'}
-        </button>
-      </form>
     </div>
   )
 }
